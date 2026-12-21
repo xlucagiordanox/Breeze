@@ -820,8 +820,18 @@ class BreezeApp(Gtk.Application):
         w, h = self.cfg["window_size"]
         win.set_default_size(int(w), int(h))
         win.set_title(f"Breeze - {_user_host_label()}")
+        # Window icon: prefer the icon installed in the system theme
+        # ("breeze", set by the .deb); when running from the source tree
+        # there is no system icon, so load the bundled PNG directly.
         try:
             win.set_default_icon_name("breeze")
+        except Exception:
+            pass
+        try:
+            from breeze import icon_path
+            _icon_file = icon_path(128) or icon_path()
+            if _icon_file:
+                win.set_icon_name(_icon_file)
         except Exception:
             pass
 
@@ -1464,6 +1474,14 @@ def tab_label_widget(tab):
 
 
 def main():
+    # Make the bundled app icon resolvable as icon name "breeze" for the
+    # icon theme (matters when running from the source tree, where no
+    # system icon is installed by a package).
+    try:
+        from breeze import install_icon
+        install_icon("breeze")
+    except Exception:
+        pass
     app = BreezeApp()
     return app.run(sys.argv)
 
