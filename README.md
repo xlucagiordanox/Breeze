@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/img/breeze-icon.png" alt="Breeze icon" width="128" height="128">
+</p>
+
 # Breeze
 
 A lightweight Linux terminal built with **GTK4** and **VTE 3.91**, designed around
