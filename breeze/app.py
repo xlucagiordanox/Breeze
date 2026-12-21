@@ -512,17 +512,33 @@ class BreezeApp(Gtk.Application):
 
         win.set_child(container)
 
-        # "+" button next to the tab strip to add new tabs.
-        self._new_tab_button = Gtk.Button.new_from_icon_name("list-add-symbolic")
-        self._new_tab_button.add_css_class("flat")
-        self._new_tab_button.set_tooltip_text("New tab (Ctrl+Shift+T)")
-        self._new_tab_button.connect("clicked", lambda *_: self.add_new_tab())
-        # Pack the button after the tab bar inside the notebook header.
+        # "+" button next to the tab strip to add new tabs, preceded by a
+        # terminal-transparency slider (percentage label + scale).
+        self._term_opacity_scale = None
+        self._term_opacity_label = None
         try:
             header = self.notebook.get_first_child()
             while header is not None:
                 nxt = header.get_next_sibling()
                 if isinstance(header, Gtk.Box) and header.get_orientation() == Gtk.Orientation.HORIZONTAL:
+                    self._term_opacity_label = Gtk.Label(label="100%")
+                    self._term_opacity_label.set_halign(Gtk.Align.END)
+                    self._term_opacity_scale = Gtk.Scale.new(
+                        Gtk.Orientation.HORIZONTAL,
+                        Gtk.Adjustment.new(1.0, 0.1, 1.0, 0.01, 0.1, 0.0))
+                    self._term_opacity_scale.set_draw_value(False)
+                    self._term_opacity_scale.set_size_request(100, -1)
+                    self._term_opacity_scale.set_tooltip_text(
+                        locales.t("transparency"))
+                    self._term_opacity_scale.connect(
+                        "value-changed", self._on_term_opacity_changed)
+                    header.append(self._term_opacity_label)
+                    header.append(self._term_opacity_scale)
+
+                    self._new_tab_button = Gtk.Button.new_from_icon_name("list-add-symbolic")
+                    self._new_tab_button.add_css_class("flat")
+                    self._new_tab_button.set_tooltip_text("New tab (Ctrl+Shift+T)")
+                    self._new_tab_button.connect("clicked", lambda *_: self.add_new_tab())
                     header.append(self._new_tab_button)
                     break
                 header = nxt
@@ -531,6 +547,8 @@ class BreezeApp(Gtk.Application):
                 self._new_tab_button = None
         except Exception:
             self._new_tab_button = None
+            self._term_opacity_scale = None
+            self._term_opacity_label = None
 
         # Keyboard shortcuts.
         self._install_shortcuts(win)
@@ -541,6 +559,17 @@ class BreezeApp(Gtk.Application):
         self.window = win
         self._apply_theme(self.cfg["theme"])
         self.add_new_tab()
+        # Seed the terminal-transparency slider from the persisted value
+        # (without re-saving the config).
+        try:
+            term_op = max(0.1, min(1.0, float(self.cfg.get("term_opacity", 1.0))))
+            if self._term_opacity_scale is not None:
+                self._term_opacity_scale.set_value(term_op)
+            if self._term_opacity_label is not None:
+                self._term_opacity_label.set_text("%d%%" % round(term_op * 100))
+            self._apply_opacity(term_op)
+        except Exception:
+            pass
 
     def _install_shortcuts(self, win):
         """Ctrl-based accelerators for tab management."""
@@ -580,7 +609,12 @@ class BreezeApp(Gtk.Application):
                                                 n=self.notebook.get_n_pages() + 1))
         tab.apply_theme(themes_mod.get_theme(self.cfg["theme"]))
         tab.set_font(self.cfg["font"])
-        tab.apply_opacity(self.cfg["opacity"])
+        # New tabs inherit the current window transparency.
+        try:
+            term_op = max(0.1, min(1.0, float(self.cfg.get("term_opacity", 1.0))))
+            self.window.set_opacity(term_op)
+        except Exception:
+            pass
 
         idx = self.notebook.append_page(tab, tab_label_widget(tab))
         self.notebook.set_current_page(idx)
@@ -747,7 +781,8 @@ class BreezeApp(Gtk.Application):
             tab.apply_theme(theme)
         self._apply_music_bar_theme(theme)
         self._refresh_theme_picker_active()
-        self._apply_opacity(self.cfg["opacity"])
+        # Note: window opacity is controlled by the transparency slider,
+        # not by theme changes, so we do NOT call _apply_opacity here.
 
     def _build_music_bar(self):
         """Create the bottom MusicBar; returns None when music is unusable.
@@ -830,11 +865,10 @@ class BreezeApp(Gtk.Application):
         where unsupported we fall back to a translucent CSS background so
         the user still sees transparency via the compositor.
         """
-        opacity = max(0.0, min(1.0, float(opacity)))
-        self.cfg["opacity"] = opacity
-        cfg_mod.save_config(self.cfg)
+        opacity = max(0.1, min(1.0, float(opacity)))
         if self.window is None:
             return
+        # Apply opacity to the WINDOW so everything behind is visible.
         try:
             self.window.set_opacity(opacity)
         except Exception:
@@ -850,6 +884,41 @@ class BreezeApp(Gtk.Application):
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
 
+    def _on_term_opacity_changed(self, scale):
+        """Terminal-transparency slider moved: apply window opacity."""
+        try:
+            value = max(0.1, min(1.0, float(scale.get_value())))
+        except (TypeError, ValueError):
+            return
+        self.cfg["term_opacity"] = value
+        cfg_mod.save_config(self.cfg)
+        # Apply window opacity so the user can see behind the terminal.
+        self._apply_opacity(value)
+        if self._term_opacity_label is not None:
+            try:
+                self._term_opacity_label.set_text("%d%%" % round(value * 100))
+            except Exception:
+                pass
+
+    def _apply_term_opacity(self, opacity):
+        """Set terminal (not window) transparency.
+
+        The opacity is applied to the VTE terminal widget's own 'opacity'
+        property, so the window chrome (header bar, music bar) stays fully
+        opaque while the terminal content becomes translucent.
+        """
+        opacity = max(0.1, min(1.0, float(opacity)))
+        try:
+            self._term_opacity_value = opacity
+            for i in range(self.notebook.get_n_pages()):
+                page = self.notebook.get_nth_page(i)
+                try:
+                    page.terminal.set_property("opacity", opacity)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------
     # Misc
     # ------------------------------------------------------------------
@@ -863,7 +932,7 @@ class BreezeApp(Gtk.Application):
         dialog = Gtk.AboutDialog.new()
         dialog.set_transient_for(self.window)
         dialog.set_program_name("Breeze")
-        dialog.set_version("0.3.0")
+        dialog.set_version("0.4.0")
         dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
         dialog.set_license_type(Gtk.License.MIT_X11)
         dialog.present()

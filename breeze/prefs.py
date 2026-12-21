@@ -44,7 +44,7 @@ _LABELS = {
     "theme": "Theme",
     "language": "Language",
     "font": "Font",
-    "opacity": "Opacity",
+    "opacity": "Window Opacity",
     "shell": "Shell",
     "scrollback_lines": "Scrollback lines",
 }

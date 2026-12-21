@@ -26,6 +26,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "language": "en",
     "font": "Monospace 11",
     "opacity": 1.0,
+    "term_opacity": 1.0,
     "volume": 1.0,
     "scrollback_lines": 10000,
     "shell": "",
@@ -76,6 +77,13 @@ def validate(cfg: Any) -> Dict[str, Any]:
         pass  # keep default
     else:
         out["volume"] = max(0.0, min(1.0, float(volume)))
+
+    # --- term_opacity: float clamped to [0.0, 1.0] ---
+    term_opacity = cfg.get("term_opacity")
+    if isinstance(term_opacity, bool) or not isinstance(term_opacity, (int, float)):
+        pass  # keep default
+    else:
+        out["term_opacity"] = max(0.0, min(1.0, float(term_opacity)))
 
     # --- scrollback_lines: positive int ---
     lines = cfg.get("scrollback_lines")
