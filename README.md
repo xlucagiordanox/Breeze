@@ -2,7 +2,7 @@
 
 A lightweight Linux terminal built with **GTK4** and **VTE 3.91**, designed around
 a single window with multiple independent terminal tabs, selectable color themes,
-internationalized menus (English / Italian) and window transparency.
+an integrated music player bar and window transparency.
 
 Breeze is a plain Python package: it uses the system GTK4 and VTE libraries
 through PyGObject, so there is nothing to compile and no pip dependencies to install.
@@ -15,8 +15,13 @@ through PyGObject, so there is nothing to compile and no pip dependencies to ins
 - **Six built-in themes** — `dark` (Dracula-flavored), `light`,
   `solarized-dark`, `solarized-light`, `monochrome` and `ocean`.
   Pick one from the **View → Theme** menu.
-- **Internationalized menus** — menu labels are available in English and Italian.
-  English is the default UI language; switch from **View → Language**.
+- **Music player bar** — a GStreamer-backed audio bar under the terminal: open
+  audio file, previous/play-pause/stop/next, a draggable seek bar, playback time
+  ('position / duration'), volume control and automatic queue looping across all
+  audio files of the loaded folder.
+- **System stats strip** — optional CPU / GPU / GPU temperature / RAM / network
+  readouts above the music bar, each toggleable from the **View** menu.
+- **In-terminal search** — find text in the active tab (`Ctrl+Shift+F`).
 - **Window transparency** — an **Opacity** slider in the **View** menu sets the
   transparency of the whole window; on compositors without surface opacity,
   Breeze falls back to a translucent CSS background.
@@ -86,18 +91,12 @@ closes its tab.
 
 ## Menus
 
-- **File** — New Tab, Close Tab, Quit.
-- **Edit** — Copy, Paste, Select All.
-- **View** —
-  - Next/Previous tab navigation
-  - Font size increase/decrease
-  - Reset terminal
-  - **Theme** submenu: Dark, Light, Solarized Dark, Solarized Light,
-    Monochrome, Ocean
-  - **Language** submenu: EN, IT
-  - **Opacity** slider: window transparency from 0.0 (transparent) to
-    1.0 (fully opaque)
-- **Help** — About.
+- **File** — placeholder (reserved for future entries).
+- **View** — system-stats checkboxes: CPU, GPU, GPU temperature, RAM, network.
+- **Help** — placeholder (reserved for future entries).
+
+Theme selection and the opacity slider live in the tab-bar / header area, and
+keyboard shortcuts below cover tab management.
 
 A right-click context menu on the terminal also offers Copy / Paste / Clear.
 
