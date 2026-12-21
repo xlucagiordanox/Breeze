@@ -15,6 +15,11 @@ Public contract:
               current_index: int | None
               is_playing: bool
               title: str                   # current track basename, no extension
+        - Time queries (nanoseconds, -1 when unknown):
+              position_ns(), duration_ns()
+              time_label() -> str          # 'm:ss / m:ss', '' when unknown
+        Module-level helper:
+              format_time(ns) -> str       # 'm:ss' or 'h:mm:ss'; '' for <0
         - Signals via callback:
               player.on_state_change = callable(state: str)
                   state in {'stopped', 'playing', 'paused'}
@@ -42,8 +47,10 @@ Public contract:
           toggle button ('media-playback-start-symbolic' /
           'media-playback-pause-symbolic', swaps icon on state change), stop
           button ('media-playback-stop-symbolic'), next-track button
-          ('media-skip-forward-symbolic'), and an ellipsized track label
-          showing the current track title or 'No track loaded'.
+          ('media-skip-forward-symbolic'), an ellipsized track label
+          showing the current track title or 'No track loaded', a time label
+          showing 'position / duration' (refreshed every second while the
+          bar exists; empty when unknown), and the volume slider.
         - All buttons use add_css_class('flat').
         - Methods:
               load_folder(path) -> int  # scan folder for audio files whose
@@ -95,7 +102,22 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Callable, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
+
+
+def format_time(ns: int) -> str:
+    """Format a nanosecond duration as 'm:ss' (or 'h:mm:ss' for >= 1 hour).
+
+    Negative or unknown values (Gst.CLOCK_TIME_NONE) yield ''.
+    """
+    if ns is None or ns < 0:
+        return ""
+    total = int(ns) // 1_000_000_000  # ns -> seconds
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return "%d:%02d:%02d" % (h, m, s)
+    return "%d:%02d" % (m, s)
 
 # ---------------------------------------------------------------------------
 # Optional GI imports. The module MUST stay importable even when GTK or
@@ -387,6 +409,40 @@ class MusicPlayer:
         """Current playback volume in [0.0, 1.0]."""
         return self._volume
 
+    def position_ns(self) -> int:
+        """Playback position in nanoseconds; -1 when unknown."""
+        if self._pipeline is None:
+            return -1
+        try:
+            ok, pos = self._pipeline.query_position(Gst.Format.TIME)
+            return int(pos) if ok and pos >= 0 else -1
+        except Exception:
+            return -1
+
+    def duration_ns(self) -> int:
+        """Total duration of the current track in nanoseconds; -1 when unknown."""
+        if self._pipeline is None:
+            return -1
+        try:
+            ok, dur = self._pipeline.query_duration(Gst.Format.TIME)
+            return int(dur) if ok and dur >= 0 else -1
+        except Exception:
+            return -1
+
+    def time_label(self) -> str:
+        """'position / duration' string for the current track, e.g. '1:05 / 3:42'.
+
+        Returns '' when the position or duration is unknown (no track loaded,
+        live stream, or GStreamer unavailable).
+        """
+        pos = self.position_ns()
+        dur = self.duration_ns()
+        if pos < 0 and dur < 0:
+            return ""
+        pos_s = format_time(pos) if pos >= 0 else "--:--"
+        dur_s = format_time(dur) if dur >= 0 else "--:--"
+        return "%s / %s" % (pos_s, dur_s)
+
     # -- properties ----------------------------------------------------
 
     @property
@@ -587,6 +643,10 @@ if _HAVE_GTK:
             if _HAVE_PANGO:
                 self._label.set_ellipsize(Pango.EllipsizeMode.END)
 
+            # Track time label: 'position / duration' next to the title.
+            self._time_label = Gtk.Label(label="")
+            self._time_label.set_halign(Gtk.Align.END)
+
             # Volume slider (Gtk.Scale with horizontal orientation)
             self._volume_scale = Gtk.Scale.new(Gtk.Orientation.HORIZONTAL, Gtk.Adjustment.new(1.0, 0.0, 1.0, 0.01, 0.1, 0.0))
             self._volume_scale.set_draw_value(False)
@@ -604,6 +664,7 @@ if _HAVE_GTK:
             self.append(self._stop_btn)
             self.append(self._next_btn)
             self.append(self._label)
+            self.append(self._time_label)
             self.append(self._volume_scale)
 
             self._file_btn.connect("clicked", self._on_file_clicked)
@@ -614,6 +675,10 @@ if _HAVE_GTK:
 
             self._player.on_state_change = self._on_state_change
             self._player.on_track_change = self._on_track_change
+
+            # Timer to update the time label every second while playing.
+            self._time_timer_id: Optional[int] = None
+            self._start_time_timer()
 
         # -- public API ------------------------------------------------
 
@@ -763,6 +828,7 @@ if _HAVE_GTK:
                 self._playpause_btn.set_icon_name(icon)
             except Exception:
                 pass
+            self._update_time_label()
 
         def _on_track_change(self, index: Optional[int]) -> None:
             title = self._player.title
@@ -772,6 +838,29 @@ if _HAVE_GTK:
                 self._set_label_text("0/%d tracks" % len(self._player.tracks))
             else:
                 self._set_label_text("No track loaded")
+            self._update_time_label()
+
+        def _start_time_timer(self) -> None:
+            """Start a GLib timer that refreshes the time label every second."""
+            if self._time_timer_id is not None:
+                return
+            self._time_timer_id = GLib.timeout_add_seconds(1, self._tick_time_label)
+
+        def _tick_time_label(self) -> bool:
+            """Timer callback: refresh the time label; keep running."""
+            self._update_time_label()
+            return True  # keep the timer alive
+
+        def _update_time_label(self) -> None:
+            """Refresh the time label from the player's position/duration."""
+            try:
+                text = self._player.time_label()
+            except Exception:
+                text = ""
+            try:
+                self._time_label.set_text(text)
+            except Exception:
+                pass
 
         def _on_volume_changed(self, scale: Any) -> None:
             """Scale slider moved: update player volume."""
@@ -961,4 +1050,12 @@ else:  # GTK unavailable: keep the module importable with a minimal stub.
 
         def _on_folder_clicked(self, *_: Any) -> None:
             """Headless stub: no-op."""
+            pass
+
+        def _start_time_timer(self) -> None:
+            """Headless stub: no timer."""
+            pass
+
+        def _update_time_label(self) -> None:
+            """Headless stub: no label."""
             pass
