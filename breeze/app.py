@@ -95,6 +95,33 @@ def _menu_button(label_text: str) -> Gtk.MenuButton:
     return btn
 
 
+def _hide_menu_button_arrow(btn: Gtk.MenuButton) -> None:
+    """Hide the dropdown arrow GTK4 MenuButtons add.
+
+    The arrow is a GtkBuiltinIcon child without a stable CSS name, so a
+    CSS selector cannot target it reliably. Walk the button's widget tree
+    instead and hide any builtin icon whose 'arrow' style class is set.
+    """
+    def find_arrows(widget):
+        child = widget.get_first_child()
+        while child is not None:
+            try:
+                classes = child.get_css_classes() or []
+                if "arrow" in classes:
+                    child.set_visible(False)
+            except Exception:
+                pass
+            find_arrows(child)
+            child = child.get_next_sibling()
+
+    try:
+        # The child tree is built lazily; probe it after realization.
+        btn.connect("realize", lambda *_: find_arrows(btn))
+        find_arrows(btn)
+    except Exception:
+        pass
+
+
 def _user_host_label() -> str:
     """Return 'nomeutentedellasessione@hostlocale' for the window title."""
     try:
@@ -544,10 +571,11 @@ class BreezeApp(Gtk.Application):
         """
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         bar.add_css_class("breeze-menubar")
-        bar.set_halign(Gtk.Align.START)
+        bar.set_halign(Gtk.Align.FILL)
 
         # --- File menu (empty placeholder) ---
         file_btn = _menu_button(locales.t("menu_file"))
+        _hide_menu_button_arrow(file_btn)
         file_menu = Gio.Menu()  # deliberately empty for now
         file_btn.set_menu_model(file_menu)
         file_btn.set_tooltip_text(locales.t("menu_file"))
@@ -555,6 +583,7 @@ class BreezeApp(Gtk.Application):
 
         # --- View menu (stats checkboxes) ---
         view_btn = _menu_button(locales.t("menu_view"))
+        _hide_menu_button_arrow(view_btn)
         view_pop = self._build_view_menu_popover(view_btn)
         view_btn.set_popover(view_pop)
         self._view_popover = view_pop
@@ -562,12 +591,50 @@ class BreezeApp(Gtk.Application):
 
         # --- Help menu (empty placeholder) ---
         help_btn = _menu_button(locales.t("menu_help"))
+        _hide_menu_button_arrow(help_btn)
         help_menu = Gio.Menu()  # deliberately empty for now
         help_btn.set_menu_model(help_menu)
         help_btn.set_tooltip_text(locales.t("menu_help"))
         bar.append(help_btn)
 
+        # --- Spacer pushes everything below to the far right ---
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        bar.append(spacer)
+
+        # --- Local IP label (far right, prefixed 'IP:') ---
+        ip_label = Gtk.Label(label=f"IP: {self._local_ip()}")
+        ip_label.add_css_class("breeze-ip-label")
+        ip_label.set_halign(Gtk.Align.END)
+        ip_label.set_margin_start(8)
+        ip_label.set_margin_end(8)
+        ip_label.set_tooltip_text("Local IP address")
+        bar.append(ip_label)
+
+        # --- Search button (magnifier icon, no function yet) ---
+        search_btn = Gtk.Button.new_from_icon_name("system-search-symbolic")
+        search_btn.add_css_class("flat")
+        search_btn.add_css_class("breeze-search-btn")
+        search_btn.set_tooltip_text("Search")
+        search_btn.set_margin_end(4)
+        bar.append(search_btn)
+
         return bar
+
+    @staticmethod
+    def _local_ip() -> str:
+        """Best-effort LAN IP address (no packet sent: UDP socket trick)."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                # Connecting a UDP socket does not send anything; it only
+                # lets the OS pick the outgoing interface address.
+                s.connect(("8.8.8.8", 80))
+                return s.getsockname()[0]
+            finally:
+                s.close()
+        except Exception:
+            return "n/a"
 
     def _build_view_menu_popover(self, parent_btn):
         """Popover with real CheckButton rows for the 5 system stats.
@@ -1306,6 +1373,17 @@ class BreezeApp(Gtk.Application):
                 padding: 0px 4px;
                 border-bottom: 1px solid alpha(@borders, 0.6);
             }
+            .breeze-ip-label {
+                color: alpha(@theme_fg_color, 0.7);
+                font-size: smaller;
+            }
+            .breeze-search-btn {
+                background: none;
+                border: none;
+                padding: 2px 6px;
+                min-height: 0;
+                min-width: 0;
+            }
             .breeze-menubar button,
             .breeze-menubar button:hover,
             .breeze-menubar button:active,
@@ -1323,14 +1401,11 @@ class BreezeApp(Gtk.Application):
                 color: @theme_fg_color;
                 text-shadow: none;
             }
-            /* Strip the dropdown arrow GTK4 adds to menu buttons. In
-               GTK 4.18 the arrow is a GtkBuiltinIcon node with the 'arrow'
-               CSS name inside the button's box; hiding it keeps the menu
-               bar entries reading as plain text. The legacy 'box.menu'
-               selector and the generic 'image' rule are kept as fallback. */
-            .breeze-menubar button > box > box.menu,
-            .breeze-menubar button image,
-            .breeze-menubar button arrow {
+            /* Strip the dropdown arrow GTK4 adds to menu buttons. The arrow
+               node has no stable CSS selector, so it is hidden in Python by
+               _hide_menu_button_arrow() instead; the rules below only guard
+               the legacy box.menu child. */
+            .breeze-menubar button > box > box.menu {
                 -gtk-icon-transform: none;
                 margin: 0;
                 padding: 0;
