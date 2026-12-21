@@ -50,7 +50,9 @@ Public contract:
           ('media-skip-forward-symbolic'), an ellipsized track label
           showing the current track title or 'No track loaded', a time label
           showing 'position / duration' (refreshed every second while the
-          bar exists; empty when unknown), and the volume slider.
+          bar exists; empty when unknown), a 'vol.' label, and the volume
+          slider. A draggable seek slider sits right of the time label;
+          the seek handle follows playback every second.
         - All buttons use add_css_class('flat').
         - Methods:
               load_folder(path) -> int  # scan folder for audio files whose
@@ -309,7 +311,14 @@ class MusicPlayer:
             return False
 
     def play(self) -> bool:
-        """Start (or resume) playback of the current track. False if inert."""
+        """Start or resume playback of the current track. False if inert.
+
+        Resume-after-pause keeps the position: we only re-arm the pipeline
+        (NULL -> READY -> PLAYING with the uri) when nothing is loaded or
+        the previous play stopped at the track start. A plain pause() sets
+        the pipeline to PAUSED, and resuming from there must NOT restart
+        the track from the beginning.
+        """
         if self._pipeline is None:
             return False
         try:
@@ -317,6 +326,10 @@ class MusicPlayer:
                 if not self.tracks:
                     return False
                 self._select(0)
+            # Resuming a paused pipeline: keep the playback position.
+            if self._state == "paused":
+                self._pipeline.set_state(Gst.State.PLAYING)
+                return True
             # playbin in this GStreamer build silently drops a newly set
             # 'uri' when driven NULL -> PLAYING in one go: reaching PLAYING
             # resets the property to its previous value, so the pipeline
@@ -428,6 +441,33 @@ class MusicPlayer:
             return int(dur) if ok and dur >= 0 else -1
         except Exception:
             return -1
+
+    def seek(self, position_ns: int) -> bool:
+        """Seek the current track to *position_ns* (clamped to [0, duration]).
+
+        Works while playing, paused or stopped. Returns False when the
+        position/duration is unknown or the seek fails (e.g. live stream).
+        """
+        if self._pipeline is None or position_ns < 0:
+            return False
+        dur = self.duration_ns()
+        target = int(position_ns)
+        if dur >= 0:
+            target = max(0, min(target, dur - 1))
+        try:
+            if self._pipeline.get_state(0)[1] == Gst.State.NULL:
+                # Parked pipeline: a seek would be dropped, so bring it to
+                # READY first (seeking in READY is valid and arms the new
+                # position for the next play).
+                self._pipeline.set_state(Gst.State.READY)
+            ok = self._pipeline.seek(1.0, Gst.Format.TIME,
+                                     Gst.SeekFlags.FLUSH | Gst.SeekFlags.KEY_UNIT,
+                                     Gst.SeekType.SET, target,
+                                     Gst.SeekType.NONE, -1)
+            return bool(ok)
+        except Exception as exc:
+            log.warning("seek(%r) failed: %s", position_ns, exc)
+            return False
 
     def time_label(self) -> str:
         """'position / duration' string for the current track, e.g. '1:05 / 3:42'.
@@ -556,9 +596,10 @@ class MusicPlayer:
     def _message_src(message: Any) -> Any:
         """Return the source element of a bus message, or None.
 
-        GI exposes this as the plain attribute `src` on current builds;
-        older builds use get_src(). Guard both so the callback never dies
-        with AttributeError (which would silently break EOS auto-advance).
+        The GI binding exposes this differently across builds: attribute
+        `src`, method `get_src()`, or property 'src'. Guard all three so
+        the callback never dies with AttributeError (which would silently
+        break EOS auto-advance and state tracking).
         """
         try:
             return message.src
@@ -568,6 +609,10 @@ class MusicPlayer:
             fn = getattr(message, "get_src", None)
             if callable(fn):
                 return fn()
+        except Exception:
+            pass
+        try:
+            return message.get_property("src")
         except Exception:
             pass
         return None
@@ -643,14 +688,48 @@ if _HAVE_GTK:
             if _HAVE_PANGO:
                 self._label.set_ellipsize(Pango.EllipsizeMode.END)
 
-            # Track time label: 'position / duration' next to the title.
+            # Track time label: 'position / duration' moved to the LEFT of
+            # the volume slider (next to the 'vol.' label).
             self._time_label = Gtk.Label(label="")
             self._time_label.set_halign(Gtk.Align.END)
+
+            # Seek bar: draggable position slider over the current track.
+            self._seek_scale = Gtk.Scale.new(
+                Gtk.Orientation.HORIZONTAL,
+                Gtk.Adjustment.new(0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+            self._seek_scale.set_draw_value(False)
+            self._seek_scale.set_hexpand(True)  # share leftover bar width
+            self._seek_scale.set_size_request(140, -1)
+            self._seek_scale.set_tooltip_text("Seek")
+            # Keep the handler id so the periodic refresh can block the
+            # echo while moving the handle. NOTE: block it on the WIDGET
+            # (handler_block by id); the adjustment's handler_block_by_func
+            # does not see value-changed handlers on this binding and
+            # raises TypeError, which used to kill every timer tick and
+            # freeze the handle at 0 (the 'progress bar stuck' bug).
+            self._seek_value_handler_id = self._seek_scale.connect(
+                "value-changed", self._on_seek_moved)
+            try:
+                self._seek_scale.connect("button-press-event",
+                                         self._on_seek_press)
+                self._seek_scale.connect("button-release-event",
+                                         self._on_seek_release)
+            except Exception:
+                # Older GTK builds may not expose these events on Scale:
+                # value-changed alone still drives seeking.
+                pass
+            self._seek_dragging = False
+            self._seek_duration_ns = 0  # cached per track, for seek mapping
+
+            # Duration label (full track 'm:ss') is now shown as part of
+            # the 'position / duration' time label, so remove the separate
+            # duration label.
 
             # Volume slider (Gtk.Scale with horizontal orientation)
             self._volume_scale = Gtk.Scale.new(Gtk.Orientation.HORIZONTAL, Gtk.Adjustment.new(1.0, 0.0, 1.0, 0.01, 0.1, 0.0))
             self._volume_scale.set_draw_value(False)
             self._volume_scale.set_size_request(120, -1)
+            self._volume_scale.add_css_class("volume")
             self._volume_scale.connect("value-changed", self._on_volume_changed)
             try:
                 from breeze import locales as _locales
@@ -658,13 +737,19 @@ if _HAVE_GTK:
             except Exception:
                 self._volume_scale.set_tooltip_text("Volume")
 
+            # "Vol." label to the LEFT of the volume slider.
+            self._volume_label = Gtk.Label(label="vol.")
+            self._volume_label.set_halign(Gtk.Align.END)
+
             self.append(self._file_btn)
             self.append(self._prev_btn)
             self.append(self._playpause_btn)
             self.append(self._stop_btn)
             self.append(self._next_btn)
-            self.append(self._label)
             self.append(self._time_label)
+            self.append(self._seek_scale)
+            self.append(self._label)
+            self.append(self._volume_label)
             self.append(self._volume_scale)
 
             self._file_btn.connect("clicked", self._on_file_clicked)
@@ -819,7 +904,40 @@ if _HAVE_GTK:
             if self._player.is_playing:
                 self.pause()
             else:
-                self.play()
+                # 'paused' must resume in place; anything else (stopped)
+                # starts the current track from the beginning.
+                if self._player._state == "paused":
+                    self._player.resume()
+                else:
+                    self.play()
+
+        # -- seek bar ----------------------------------------------------
+
+        def _on_seek_press(self, scale: Any, event: Any) -> bool:
+            """User grabbed the seek slider: stop timer updates while dragging."""
+            self._seek_dragging = True
+            return False  # let the Scale handle the click normally
+
+        def _on_seek_release(self, scale: Any, event: Any) -> bool:
+            """User released the seek slider: seek to the picked position."""
+            self._seek_dragging = False
+            self._seek_to_value()
+            return False
+
+        def _on_seek_moved(self, scale: Any) -> None:
+            """value-changed fallback (keyboard/scroll adjustments)."""
+            if not self._seek_dragging:
+                self._seek_to_value()
+
+        def _seek_to_value(self) -> None:
+            """Map the slider value (0..1) to a position and seek."""
+            dur_ns = self._seek_duration_ns
+            if dur_ns <= 0:
+                return
+            frac = self._seek_scale.get_value()
+            pos_ns = int(frac * dur_ns)
+            self._player.seek(pos_ns)
+            self._update_time_label()
 
         def _on_state_change(self, state: str) -> None:
             icon = ("media-playback-pause-symbolic" if state == "playing"
@@ -852,7 +970,7 @@ if _HAVE_GTK:
             return True  # keep the timer alive
 
         def _update_time_label(self) -> None:
-            """Refresh the time label from the player's position/duration."""
+            """Refresh the time label and seek slider from the player."""
             try:
                 text = self._player.time_label()
             except Exception:
@@ -861,6 +979,44 @@ if _HAVE_GTK:
                 self._time_label.set_text(text)
             except Exception:
                 pass
+            self._update_seek_scale()
+
+        def _update_duration_label(self) -> None:
+            """No-op: the duration is now part of the 'position / duration'
+            time label, shown left of the volume slider."""
+            pass
+
+        def _update_seek_scale(self) -> None:
+            """Sync the seek slider with the current playback position.
+
+            The slider range is 0..1 (fraction of the track). While the user
+            is dragging it we leave it alone; otherwise we move the handle
+            to the live position.
+            """
+            if self._seek_dragging:
+                return
+            dur_ns = self._player.duration_ns()
+            self._seek_duration_ns = dur_ns if dur_ns > 0 else 0
+            if dur_ns <= 0:
+                # Unknown duration (no track / live stream): flatten the bar.
+                adj = self._seek_scale.get_adjustment()
+                if adj.get_upper() != 1.0:
+                    adj.configure(0.0, 1.0, 1.0, 0.0, 0.0, 0.0)
+                self._seek_scale.set_sensitive(False)
+                return
+            self._seek_scale.set_sensitive(True)
+            pos_ns = self._player.position_ns()
+            frac = 0.0 if pos_ns < 0 else max(0.0, min(1.0, pos_ns / dur_ns))
+            # Block the value-changed signal so our own update doesn't echo
+            # back into a seek (the slider is only authoritative on release).
+            # Block on the widget by handler id: the adjustment-level
+            # handler_block_by_func does not see this handler on this
+            # binding and raises TypeError (frozen-handle bug).
+            self._seek_scale.handler_block(self._seek_value_handler_id)
+            try:
+                self._seek_scale.set_value(frac)
+            finally:
+                self._seek_scale.handler_unblock(self._seek_value_handler_id)
 
         def _on_volume_changed(self, scale: Any) -> None:
             """Scale slider moved: update player volume."""
