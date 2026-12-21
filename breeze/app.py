@@ -283,6 +283,13 @@ class BreezeApp(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        # Application-level default icon: makes the window icon resolvable
+        # by the name "breeze" even when running from the source tree
+        # (install_icon() below has populated the user icon theme).
+        try:
+            self.set_default_icon_name("breeze")
+        except Exception:
+            pass
         self.cfg = cfg_mod.load_config()
         self.window = None
         self.notebook = None
