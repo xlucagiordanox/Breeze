@@ -581,6 +581,12 @@ class BreezeApp(Gtk.Application):
         bar.add_css_class("breeze-menubar")
         bar.set_halign(Gtk.Align.FILL)
 
+        # App icon at the very left of the menu bar (top-left of the
+        # window): XFCE/Xfwm does not render the icon inside the
+        # client-side header bar, so we show it here instead.
+        if getattr(self, "_app_icon_picture", None) is not None:
+            bar.append(self._app_icon_picture)
+
         # --- File menu (empty placeholder) ---
         file_btn = _menu_button(locales.t("menu_file"))
         _hide_menu_button_arrow(file_btn)
@@ -853,6 +859,24 @@ class BreezeApp(Gtk.Application):
             # Never let a broken theme picker prevent the window opening.
             pass
         win.set_titlebar(header)
+        # XFCE/Xfwm does not draw the icon inside a client-side header
+        # bar; expose it as a widget at the very start of the menubar so
+        # it shows in the top-left of the window content area.
+        try:
+            from breeze import icon_path as _breeze_icon_path
+            _icon_file = _breeze_icon_path(48) or _breeze_icon_path()
+            if _icon_file:
+                _icon_picture = Gtk.Picture.new_for_filename(_icon_file)
+                _icon_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+                _icon_picture.set_can_shrink(True)
+                _icon_picture.set_size_request(24, 24)
+                _icon_picture.set_margin_start(6)
+                _icon_picture.set_margin_top(4)
+                _icon_picture.set_margin_bottom(4)
+                _icon_picture.set_valign(Gtk.Align.CENTER)
+                self._app_icon_picture = _icon_picture
+        except Exception:
+            self._app_icon_picture = None
 
         # Main content: notebook on top, optional music bar below. The bar
         # lives in the window-level container, so it survives tab close/open.
