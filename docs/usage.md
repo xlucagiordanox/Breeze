@@ -12,11 +12,10 @@ window transparency.
 4. [Managing tabs](#managing-tabs)
 5. [Keyboard shortcuts](#keyboard-shortcuts)
 6. [Themes](#themes)
-7. [Language (English / Italian)](#language-english--italian)
-8. [Window transparency](#window-transparency)
-9. [Font size](#font-size)
-10. [Configuration file](#configuration-file)
-11. [Troubleshooting](#troubleshooting)
+7. [Window transparency](#window-transparency)
+8. [Font size](#font-size)
+9. [Configuration file](#configuration-file)
+10. [Troubleshooting](#troubleshooting)
 
 ## Getting started
 
@@ -60,11 +59,11 @@ breeze
 
 The window consists of:
 
-- A **menu bar** (File / Edit / View / Help). Menu labels are translated into
-  the active UI language (English by default, Italian available).
+- A **menu bar** (File / View / Help).
 - A **notebook of tabs** along the top. Each tab label shows the tab title and
   a close button (×).
 - The **terminal area**, which displays the active tab's VTE terminal.
+- An optional **music player bar** and **system stats strip** below the tabs.
 
 The window title shows the number of open tabs, e.g. `Breeze — Terminal (3)`.
 
@@ -72,7 +71,7 @@ The window title shows the number of open tabs, e.g. `Breeze — Terminal (3)`.
 
 | Action | How |
 |---|---|
-| Open a new tab | `Ctrl+Shift+T` or **File → New Tab** |
+| Open a new tab | `Ctrl+Shift+T` |
 | Close the current tab | `Ctrl+W` or the × button on the tab label |
 | Next tab | `Ctrl+PageDown` |
 | Previous tab | `Ctrl+PageUp` |
@@ -100,7 +99,8 @@ A right-click context menu on the terminal also provides Copy / Paste / Clear.
 
 ## Themes
 
-Six themes are built in. Choose one from **View → Theme**; the selection is
+Six base themes are built in, plus **100 extra generated color-combination
+themes** (106 in total). Choose one from the theme selector; the selection is
 applied immediately to the current terminal and saved to the configuration file
 so it persists across sessions.
 
@@ -116,16 +116,6 @@ so it persists across sessions.
 Each theme defines the terminal background, foreground, cursor color, accent
 color and a full 16-color ANSI palette, so `ls --color`, vim, and other
 color-aware programs render consistently with the chosen theme.
-
-## Language (English / Italian)
-
-Menu labels are internationalized. The default UI language is **English**.
-
-To switch language, open **View → Language** and pick **EN** or **IT**. The
-menu bar is rebuilt instantly with the new labels, and the choice is saved to
-the configuration file, so the next launch starts in the language you selected.
-
-Unknown or missing translations fall back to English gracefully.
 
 ## Window transparency
 
@@ -182,10 +172,8 @@ If the file is deleted, Breeze recreates it with default values on next launch.
 - **Transparency has no effect** — your compositor may not support window
   opacity; Breeze then uses a translucent background fallback, which requires a
   running compositor (picom, GNOME/KWin compositor, etc.).
-- **Menu language did not change** — switch via **View → Language**; the menu
-  bar updates immediately. If it still shows English, check that
-  `~/.config/breeze/config.json` contains the desired `"language"` value and is
-  writable.
+- **Menu language did not change** — the UI language is fixed to English for
+  now; check `~/.config/breeze/config.json` if labels look wrong.
 - **Tab disappeared after typing `exit`** — expected behavior: closing the
   shell closes its tab. Closing the last tab exits Breeze.
 

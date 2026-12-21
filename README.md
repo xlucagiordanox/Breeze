@@ -13,8 +13,9 @@ through PyGObject, so there is nothing to compile and no pip dependencies to ins
   of VTE terminal tabs. Each tab runs its own PTY shell instance, so tabs are fully
   independent terminals that share one window (and one transparency setting).
 - **Six built-in themes** — `dark` (Dracula-flavored), `light`,
-  `solarized-dark`, `solarized-light`, `monochrome` and `ocean`.
-  Pick one from the **View → Theme** menu.
+  `solarized-dark`, `solarized-light`, `monochrome` and `ocean`, plus
+  **100 extra generated color-combination themes** (106 in total).
+  Pick one from the theme selector.
 - **Music player bar** — a GStreamer-backed audio bar under the terminal: open
   audio file, previous/play-pause/stop/next, a draggable seek bar, playback time
   ('position / duration'), volume control and automatic queue looping across all
