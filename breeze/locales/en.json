@@ -27,5 +27,10 @@
   "font_size_decrease": "Decrease Font Size",
   "reset": "Reset",
   "fullscreen": "Fullscreen",
-  "volume": "Volume"
+  "volume": "Volume",
+  "stat_cpu": "CPU Usage",
+  "stat_gpu": "GPU Usage",
+  "stat_gpu_temp": "GPU Temperature",
+  "stat_ram": "RAM Used (%)",
+  "stat_net": "Network Bandwidth"
 }

@@ -31,6 +31,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "scrollback_lines": 10000,
     "shell": "",
     "window_size": [900, 600],
+    # Which system stats are shown in the stats bar (View menu).
+    # All enabled by default; each toggle persists here.
+    "stats": {
+        "cpu": True,
+        "gpu": True,
+        "gpu_temp": True,
+        "ram": True,
+        "net": True,
+    },
 }
 
 
@@ -106,6 +115,16 @@ def validate(cfg: Any) -> Dict[str, Any]:
                 out["window_size"] = [w, h]
         except (TypeError, ValueError):
             pass
+
+    # --- stats: per-key booleans (View-menu checkboxes) ---
+    stats = cfg.get("stats")
+    if isinstance(stats, dict):
+        merged = dict(DEFAULT_CONFIG["stats"])  # start from all-True
+        for k in merged:
+            v = stats.get(k)
+            if isinstance(v, bool):
+                merged[k] = v
+        out["stats"] = merged
 
     return out
 

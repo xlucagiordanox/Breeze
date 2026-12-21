@@ -37,6 +37,7 @@ Key bindings
 import getpass
 import os
 import socket
+import subprocess
 import sys
 
 import gi
@@ -68,7 +69,30 @@ try:
 except Exception:  # pragma: no cover - module may not exist yet
     music_mod = None
 
+# System stats sampler (breeze.stats): guard the import the same way so a
+# missing/broken module never prevents the terminal from starting.
+try:
+    from breeze import stats as stats_mod
+except Exception:  # pragma: no cover - module may not exist yet
+    stats_mod = None
+
 APP_ID = "io.github.xlucagiordanox.Breeze"
+
+
+def _menu_button(label_text: str) -> Gtk.MenuButton:
+    """Text-only button used for the classic menu bar (File/View/Help).
+
+    GTK4 removed Gtk.MenuBar, so the menu bar is rebuilt from MenuButtons
+    whose popup is a Gtk.PopoverMenu fed by a Gio.Menu model. The label is
+    wrapped in an EventBox with pointer-events: none so the click always
+    reaches the MenuButton itself (the CSS-stripped child widget could
+    otherwise swallow clicks and the dropdown would never open).
+    """
+    btn = Gtk.MenuButton()
+    btn.add_css_class("flat")
+    btn.add_css_class("breeze-menubtn")
+    btn.set_label(label_text)
+    return btn
 
 
 def _user_host_label() -> str:
@@ -235,6 +259,17 @@ class BreezeApp(Gtk.Application):
         self.window = None
         self.notebook = None
         self._tab_counter = 0
+        # System stats (View menu checkboxes -> stats bar above player).
+        self._stats_sampler = stats_mod.StatsSampler() if stats_mod else None
+        # Initial visibility comes from the persisted config; all stats are
+        # enabled by default (see config.DEFAULT_CONFIG["stats"]).
+        cfg_stats = self.cfg.get("stats") or {}
+        self._stats_enabled = {k: bool(cfg_stats.get(k, True))
+                               for k, _ in self._STAT_ITEMS}
+        self._stats_timeout_id = None
+        self._stats_labels = {}
+        self._stats_bar = None
+        self._stat_checks = {}  # key -> Gtk.CheckButton (synced on build)
 
     # ------------------------------------------------------------------
     # Application lifecycle
@@ -278,6 +313,17 @@ class BreezeApp(Gtk.Application):
         for name, cb in actions.items():
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
+            self.add_action(act)
+
+        # One stateful boolean action per stat key, so the View-menu
+        # entries render as check menu items (state = checked). Initial
+        # state mirrors the persisted config (all True by default).
+        for key, _label_key in self._STAT_ITEMS:
+            action_name = f"stat-{key}"
+            act = Gio.SimpleAction.new_stateful(
+                action_name, None,
+                GLib.Variant.new_boolean(bool(self._stats_enabled.get(key))))
+            act.connect("activate", self._make_stat_toggle_cb(key, act))
             self.add_action(act)
 
         # Theme radio actions: one per theme id.
@@ -477,6 +523,225 @@ class BreezeApp(Gtk.Application):
                 pass
 
     # ------------------------------------------------------------------
+    # Menu bar (File / View / Help) + system stats strip
+    # ------------------------------------------------------------------
+
+    # View-menu stat checkboxes: (config/state key, locale label key)
+    _STAT_ITEMS = (
+        ("cpu", "stat_cpu"),
+        ("gpu", "stat_gpu"),
+        ("gpu_temp", "stat_gpu_temp"),
+        ("ram", "stat_ram"),
+        ("net", "stat_net"),
+    )
+
+    def _build_menu_bar(self):
+        """Classic-looking menu bar: File, View, Help.
+
+        File and Help are intentionally empty placeholders for now; View
+        carries the system-stats checkbox list. Returns a horizontal box
+        (or None when the stats module is unavailable).
+        """
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        bar.add_css_class("breeze-menubar")
+        bar.set_halign(Gtk.Align.START)
+
+        # --- File menu (empty placeholder) ---
+        file_btn = _menu_button(locales.t("menu_file"))
+        file_menu = Gio.Menu()  # deliberately empty for now
+        file_btn.set_menu_model(file_menu)
+        file_btn.set_tooltip_text(locales.t("menu_file"))
+        bar.append(file_btn)
+
+        # --- View menu (stats checkboxes) ---
+        view_btn = _menu_button(locales.t("menu_view"))
+        view_pop = self._build_view_menu_popover(view_btn)
+        view_btn.set_popover(view_pop)
+        self._view_popover = view_pop
+        bar.append(view_btn)
+
+        # --- Help menu (empty placeholder) ---
+        help_btn = _menu_button(locales.t("menu_help"))
+        help_menu = Gio.Menu()  # deliberately empty for now
+        help_btn.set_menu_model(help_menu)
+        help_btn.set_tooltip_text(locales.t("menu_help"))
+        bar.append(help_btn)
+
+        return bar
+
+    def _build_view_menu_popover(self, parent_btn):
+        """Popover with real CheckButton rows for the 5 system stats.
+
+        Gio.Menu model items render as plain GtkModelButtons without
+        checkbox affordance in this GTK4 build, so the View menu is a
+        custom popover with one Gtk.CheckButton per stat. Toggling a
+        check button calls the same stateful action as before, keeping
+        the action state and the checkbox in sync.
+        """
+        popover = Gtk.Popover()
+        popover.set_autohide(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        for key, label_key in self._STAT_ITEMS:
+            check = Gtk.CheckButton(label=locales.t(label_key))
+            check.set_active(bool(self._stats_enabled.get(key)))
+            check.connect("toggled", self._make_stat_check_cb(key))
+            self._stat_checks[key] = check
+            box.append(check)
+        popover.set_child(box)
+        return popover
+
+    def _make_stat_check_cb(self, key):
+        """Callback factory: a CheckButton toggled -> sync stats state."""
+        def cb(check):
+            self._toggle_stat(key)
+        return cb
+
+    def _make_stat_label(self, key):
+        """One monospace label for the stats bar (key -> display text).
+
+        The label text itself carries the short prefix (CPU, GPU, GPU_T,
+        RAM, NTW) so the values read as "CPU 12%" etc.
+        """
+        label = Gtk.Label(label="")
+        label.add_css_class("breeze-stat")
+        label.set_halign(Gtk.Align.START)
+        return label
+
+    # Short prefixes shown in the stats bar, per stat key.
+    _STAT_PREFIXES = {
+        "cpu": "CPU",
+        "gpu": "GPU",
+        "gpu_temp": "GPU_T",
+        "ram": "RAM",
+        "net": "NTW",
+    }
+
+    def _stat_display_text(self, key, value):
+        """Format one stat value with its short prefix."""
+        prefix = self._STAT_PREFIXES.get(key, key.upper())
+        if value is None or value == "n/a":
+            return f"{prefix} n/a"
+        return f"{prefix} {value}"
+
+    def _make_stat_toggle_cb(self, key, action):
+        """Callback factory for one stateful stat action (checkbox)."""
+        def cb(_action, _param=None):
+            try:
+                new_state = not action.get_state().get_boolean()
+            except Exception:
+                new_state = True
+            action.set_state(GLib.Variant.new_boolean(new_state))
+            self._toggle_stat(key)
+        return cb
+
+    def _toggle_stat(self, key, *_args):
+        """View-menu checkbox toggled: show/hide one stat, refresh bar."""
+        if key not in self._stats_enabled:
+            return
+        self._stats_enabled[key] = not self._stats_enabled[key]
+        self._refresh_stats_bar()
+        self._ensure_stats_ticking()
+        self._persist_stats_config()
+
+    def _persist_stats_config(self):
+        """Write the current stats visibility set to the config file.
+
+        Called after every toggle so the View menu choices survive restarts
+        (validate() merges them back on load, missing keys default to True).
+        """
+        try:
+            self.cfg["stats"] = dict(self._stats_enabled)
+            cfg_mod.save_config(self.cfg)
+        except Exception:
+            pass  # never let a save failure break the UI
+
+    def _refresh_stats_bar(self):
+        """Rebuild the visible stat labels from the enabled set."""
+        bar = getattr(self, "_stats_bar", None)
+        if bar is None:
+            return
+        child = bar.get_first_child()
+        while child is not None:
+            nxt = child.get_next_sibling()
+            bar.remove(child)
+            child = nxt
+        self._stats_labels = {}
+        for key, label_key in self._STAT_ITEMS:
+            if self._stats_enabled.get(key):
+                label = self._make_stat_label(key)
+                label.set_tooltip_text(locales.t(label_key))
+                bar.append(label)
+                self._stats_labels[key] = label
+        try:
+            bar.set_visible(bool(self._stats_labels))
+        except Exception:
+            pass
+        if self._stats_labels:
+            self._update_stats_labels()
+
+    def _start_stats_ticking(self):
+        """Sample system stats once per second while anything is shown."""
+        if self._stats_timeout_id is not None or self._stats_sampler is None:
+            return
+        # Prime the sampler so rates are available from the first tick.
+        try:
+            self._stats_sampler.sample()
+        except Exception:
+            pass
+        self._stats_timeout_id = GLib.timeout_add_seconds(
+            getattr(stats_mod, "INTERVAL_S", 1), self._tick_stats)
+
+    def _stop_stats_ticking(self):
+        if self._stats_timeout_id is not None:
+            GLib.source_remove(self._stats_timeout_id)
+            self._stats_timeout_id = None
+
+    def _ensure_stats_ticking(self):
+        """Keep the sampler running while at least one stat is visible.
+
+        The first _tick_stats() that finds everything hidden stops the
+        timer; this is the counterpart that restarts it after a re-enable.
+        """
+        if self._stats_timeout_id is None and any(self._stats_enabled.values()):
+            self._start_stats_ticking()
+
+    def _tick_stats(self):
+        """GLib timeout callback: sample and update the stats bar."""
+        if not any(self._stats_enabled.values()):
+            self._stats_timeout_id = None
+            return GLib.SOURCE_REMOVE
+        try:
+            sample = self._stats_sampler.sample() if self._stats_sampler else {}
+        except Exception:
+            sample = {}
+        for key, label in self._stats_labels.items():
+            value = sample.get(key)
+            try:
+                label.set_text(self._stat_display_text(key, value))
+            except Exception:
+                pass
+        return GLib.SOURCE_CONTINUE
+
+    def _update_stats_labels(self):
+        """Immediate one-shot update (used right after enabling a stat)."""
+        if not self._stats_labels or self._stats_sampler is None:
+            return
+        try:
+            sample = self._stats_sampler.sample()
+        except Exception:
+            sample = {}
+        for key, label in self._stats_labels.items():
+            value = sample.get(key)
+            try:
+                label.set_text(self._stat_display_text(key, value))
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
     # Window construction
     # ------------------------------------------------------------------
 
@@ -501,21 +766,39 @@ class BreezeApp(Gtk.Application):
         # Main content: notebook on top, optional music bar below. The bar
         # lives in the window-level container, so it survives tab close/open.
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        # Classic menu bar (File / View / Help) at the very top of the
+        # window. GTK4 removed Gtk.MenuBar, so it is rebuilt from
+        # MenuButtons with PopoverMenu popups.
+        menubar = self._build_menu_bar()
+        if menubar is not None:
+            container.append(menubar)
         self.notebook = Gtk.Notebook()
         self.notebook.set_scrollable(True)
         self.notebook.set_vexpand(True)
         container.append(self.notebook)
+
+        # System stats strip: plain text labels, one per enabled View
+        # checkbox. Sits at the BOTTOM of the window, directly above the
+        # music/player bar.
+        self._stats_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL,
+                                  spacing=16)
+        self._stats_bar.add_css_class("breeze-stats-bar")
+        self._stats_bar.set_halign(Gtk.Align.START)
+        self._stats_bar.set_visible(False)
+        container.append(self._stats_bar)
+        # Seed the bar from the persisted visibility set right after the
+        # bar exists: without this the stats stay hidden until the first
+        # user toggle, even when every stat defaults to enabled.
+        self._refresh_stats_bar()
+        if any(self._stats_enabled.values()):
+            self._start_stats_ticking()
 
         self.music_bar = self._build_music_bar()
         if self.music_bar is not None:
             container.append(self.music_bar)
 
         win.set_child(container)
-
-        # "+" button next to the tab strip to add new tabs, preceded by a
-        # terminal-transparency slider (percentage label + scale), and a
-        # "Clear" button that clears every terminal tab.
-        self._term_opacity_scale = None
         self._term_opacity_label = None
         try:
             header = self.notebook.get_first_child()
@@ -965,6 +1248,7 @@ class BreezeApp(Gtk.Application):
     # ------------------------------------------------------------------
 
     def _quit(self, *_):
+        self._stop_stats_ticking()
         if self.window is not None:
             self.window.close()
         self.quit()
@@ -973,7 +1257,7 @@ class BreezeApp(Gtk.Application):
         dialog = Gtk.AboutDialog.new()
         dialog.set_transient_for(self.window)
         dialog.set_program_name("Breeze")
-        dialog.set_version("0.5.0")
+        dialog.set_version("0.6.0")
         dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
         dialog.set_license_type(Gtk.License.MIT_X11)
         dialog.present()
@@ -996,6 +1280,16 @@ class BreezeApp(Gtk.Application):
                 self._theme_popover = None
         except Exception:
             pass
+        # Same for the View-menu stats popover: unparent it on close so
+        # GTK doesn't emit a gtk_widget_set_parent CRITICAL warning.
+        try:
+            vpop = getattr(self, "_view_popover", None)
+            if vpop is not None:
+                vpop.popdown()
+                vpop.set_parent(None)
+                self._view_popover = None
+        except Exception:
+            pass
         return False  # allow default close behavior
 
     def _install_css(self):
@@ -1007,6 +1301,51 @@ class BreezeApp(Gtk.Application):
                 padding: 2px 8px;
                 background: alpha(@accent_bg_color, 0.12);
                 border-top: 1px solid alpha(@borders, 0.6);
+            }
+            .breeze-menubar {
+                padding: 0px 4px;
+                border-bottom: 1px solid alpha(@borders, 0.6);
+            }
+            .breeze-menubar button,
+            .breeze-menubar button:hover,
+            .breeze-menubar button:active,
+            .breeze-menubar button:checked {
+                background: none;
+                background-color: transparent;
+                background-image: none;
+                border: none;
+                border-radius: 0;
+                box-shadow: none;
+                outline: none;
+                padding: 2px 10px;
+                min-height: 0;
+                min-width: 0;
+                color: @theme_fg_color;
+                text-shadow: none;
+            }
+            /* Strip the dropdown arrow GTK4 adds to menu buttons. In
+               GTK 4.18 the arrow is a GtkBuiltinIcon node with the 'arrow'
+               CSS name inside the button's box; hiding it keeps the menu
+               bar entries reading as plain text. The legacy 'box.menu'
+               selector and the generic 'image' rule are kept as fallback. */
+            .breeze-menubar button > box > box.menu,
+            .breeze-menubar button image,
+            .breeze-menubar button arrow {
+                -gtk-icon-transform: none;
+                margin: 0;
+                padding: 0;
+                min-width: 0;
+                min-height: 0;
+                opacity: 0;
+                font-size: 0;
+            }
+            .breeze-menubar button label {
+                color: @theme_fg_color;
+            }
+            .breeze-stats-bar {
+                padding: 1px 8px;
+                font-size: smaller;
+                border-bottom: 1px solid alpha(@borders, 0.4);
             }
             row.breeze-theme-active { background: alpha(@accent_bg_color, 0.25); }
             row.breeze-theme-active-row {

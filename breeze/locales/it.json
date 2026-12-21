@@ -27,5 +27,10 @@
   "font_size_decrease": "Riduci dimensione carattere",
   "reset": "Reimposta",
   "fullscreen": "Schermo intero",
-  "volume": "Volume"
+  "volume": "Volume",
+  "stat_cpu": "Uso CPU",
+  "stat_gpu": "Uso GPU",
+  "stat_gpu_temp": "Temperatura GPU",
+  "stat_ram": "RAM utilizzata (%)",
+  "stat_net": "Banda di rete"
 }
