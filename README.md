@@ -22,6 +22,10 @@ through PyGObject, so there is nothing to compile and no pip dependencies to ins
   audio files of the loaded folder.
 - **System stats strip** — optional CPU / GPU / GPU temperature / RAM / network
   readouts above the music bar, each toggleable from the **View** menu.
+- **Local network scanner** — a magnifier button in the menu bar opens a window
+  listing every host on the local network: IP address, hostname (resolved via
+  /etc/hosts, mDNS and reverse DNS) and MAC address. Background scan with a
+  rescan button; click a row to copy its IP.
 - **In-terminal search** — find text in the active tab (`Ctrl+Shift+F`).
 - **Window transparency** — an **Opacity** slider in the **View** menu sets the
   transparency of the whole window; on compositors without surface opacity,

@@ -50,6 +50,7 @@ from gi.repository import GLib, Gdk, Gio, Gtk, Vte, Pango, GObject  # noqa: E402
 
 from breeze import config as cfg_mod
 from breeze import locales
+from breeze import nethosts
 from breeze import prefs as prefs_mod
 from breeze import search as search_mod
 from breeze import themes as themes_mod
@@ -611,12 +612,14 @@ class BreezeApp(Gtk.Application):
         ip_label.set_tooltip_text("Local IP address")
         bar.append(ip_label)
 
-        # --- Search button (magnifier icon, no function yet) ---
+        # --- Search button (magnifier icon): opens the local-network
+        # --- host scanner window (breeze.nethosts) ---
         search_btn = Gtk.Button.new_from_icon_name("system-search-symbolic")
         search_btn.add_css_class("flat")
         search_btn.add_css_class("breeze-search-btn")
-        search_btn.set_tooltip_text("Search")
+        search_btn.set_tooltip_text(locales.t("network_hosts_title"))
         search_btn.set_margin_end(4)
+        search_btn.connect("clicked", lambda *_: nethosts.show_host_list(self.window))
         bar.append(search_btn)
 
         return bar
@@ -1324,7 +1327,7 @@ class BreezeApp(Gtk.Application):
         dialog = Gtk.AboutDialog.new()
         dialog.set_transient_for(self.window)
         dialog.set_program_name("Breeze")
-        dialog.set_version("0.6.0")
+        dialog.set_version("0.9.0")
         dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
         dialog.set_license_type(Gtk.License.MIT_X11)
         dialog.present()
