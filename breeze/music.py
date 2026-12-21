@@ -235,6 +235,7 @@ class MusicPlayer:
         self.on_track_change: Optional[Callable[[Optional[int]], None]] = None
 
         self._state = "stopped"
+        self._volume = 1.0
         self._pipeline: Any = None
         self._bus_watch_id: Optional[int] = None
 
@@ -374,13 +375,17 @@ class MusicPlayer:
 
     def set_volume(self, value: float) -> None:
         """Set playback volume, clamped to [0.0, 1.0]."""
+        self._volume = max(0.0, min(1.0, float(value)))
         if self._pipeline is None:
             return
         try:
-            vol = max(0.0, min(1.0, float(value)))
-            self._pipeline.set_property("volume", vol)
+            self._pipeline.set_property("volume", self._volume)
         except Exception as exc:
             log.warning("set_volume(%r) failed: %s", value, exc)
+
+    def get_volume(self) -> float:
+        """Current playback volume in [0.0, 1.0]."""
+        return self._volume
 
     # -- properties ----------------------------------------------------
 
@@ -585,8 +590,13 @@ if _HAVE_GTK:
             # Volume slider (Gtk.Scale with horizontal orientation)
             self._volume_scale = Gtk.Scale.new(Gtk.Orientation.HORIZONTAL, Gtk.Adjustment.new(1.0, 0.0, 1.0, 0.01, 0.1, 0.0))
             self._volume_scale.set_draw_value(False)
-            self._volume_scale.set_tooltip_text("Volume")
+            self._volume_scale.set_size_request(120, -1)
             self._volume_scale.connect("value-changed", self._on_volume_changed)
+            try:
+                from breeze import locales as _locales
+                self._volume_scale.set_tooltip_text(_locales.t("volume"))
+            except Exception:
+                self._volume_scale.set_tooltip_text("Volume")
 
             self.append(self._file_btn)
             self.append(self._prev_btn)

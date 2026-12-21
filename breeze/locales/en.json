@@ -26,5 +26,6 @@
   "font_size_increase": "Increase Font Size",
   "font_size_decrease": "Decrease Font Size",
   "reset": "Reset",
-  "fullscreen": "Fullscreen"
+  "fullscreen": "Fullscreen",
+  "volume": "Volume"
 }
