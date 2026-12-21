@@ -45,7 +45,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Vte", "3.91")
 gi.require_version("Gdk", "4.0")
 
-from gi.repository import GLib, Gdk, Gio, Gtk, Vte, Pango  # noqa: E402
+from gi.repository import GLib, Gdk, Gio, Gtk, Vte, Pango, GObject  # noqa: E402
 
 from breeze import config as cfg_mod
 from breeze import locales
@@ -513,7 +513,8 @@ class BreezeApp(Gtk.Application):
         win.set_child(container)
 
         # "+" button next to the tab strip to add new tabs, preceded by a
-        # terminal-transparency slider (percentage label + scale).
+        # terminal-transparency slider (percentage label + scale), and a
+        # "Clear" button that clears every terminal tab.
         self._term_opacity_scale = None
         self._term_opacity_label = None
         try:
@@ -540,6 +541,12 @@ class BreezeApp(Gtk.Application):
                     self._new_tab_button.set_tooltip_text("New tab (Ctrl+Shift+T)")
                     self._new_tab_button.connect("clicked", lambda *_: self.add_new_tab())
                     header.append(self._new_tab_button)
+
+                    clear_btn = Gtk.Button(label="Clear")
+                    clear_btn.add_css_class("flat")
+                    clear_btn.set_tooltip_text("Clear all terminals (Ctrl+L)")
+                    clear_btn.connect("clicked", lambda *_: self._vte_reset_all())
+                    header.append(clear_btn)
                     break
                 header = nxt
             else:
@@ -751,7 +758,41 @@ class BreezeApp(Gtk.Application):
     def _vte_reset(self, *_):
         tab = self._current_tab()
         if tab:
-            tab.terminal.reset(True, True)
+            self._clear_terminal(tab.terminal)
+
+    def _clear_terminal(self, terminal) -> None:
+        """Clear a terminal's screen and scrollback, preserving the shell
+        prompt.
+
+        Sends a 'clear' command to the shell by writing to the PTY using
+        the feed_child() method. This is equivalent to the user typing
+        'clear' and pressing Enter. The shell will execute the command
+        and redraw the prompt, keeping user@host visible.
+        """
+        try:
+            # Send "clear\r" to the shell's PTY. feed_child() writes to
+            # the child process's input, so the shell will execute it.
+            # NOTE: this VTE build's feed_child() takes exactly 1 argument
+            # (data); passing a size causes a silent TypeError.
+            terminal.feed_child(b"clear\r")
+        except Exception:
+            # Last-resort fallback: reset the widget entirely.
+            try:
+                terminal.reset(True, False)
+            except Exception:
+                pass
+
+    def _vte_reset_all(self):
+        """Clear every terminal tab (visible content + scrollback), keeping
+        each shell prompt intact."""
+        if self.notebook is None:
+            return
+        for i in range(self.notebook.get_n_pages()):
+            page = self.notebook.get_nth_page(i)
+            try:
+                self._clear_terminal(page.terminal)
+            except Exception:
+                pass
 
     def _change_font(self, delta):
         """Increase/decrease font size by `delta` points."""
@@ -932,7 +973,7 @@ class BreezeApp(Gtk.Application):
         dialog = Gtk.AboutDialog.new()
         dialog.set_transient_for(self.window)
         dialog.set_program_name("Breeze")
-        dialog.set_version("0.4.0")
+        dialog.set_version("0.5.0")
         dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
         dialog.set_license_type(Gtk.License.MIT_X11)
         dialog.present()
