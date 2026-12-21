@@ -863,7 +863,7 @@ class BreezeApp(Gtk.Application):
         dialog = Gtk.AboutDialog.new()
         dialog.set_transient_for(self.window)
         dialog.set_program_name("Breeze")
-        dialog.set_version("0.2.0")
+        dialog.set_version("0.3.0")
         dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
         dialog.set_license_type(Gtk.License.MIT_X11)
         dialog.present()
