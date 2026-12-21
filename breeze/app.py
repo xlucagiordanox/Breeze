@@ -820,6 +820,10 @@ class BreezeApp(Gtk.Application):
         w, h = self.cfg["window_size"]
         win.set_default_size(int(w), int(h))
         win.set_title(f"Breeze - {_user_host_label()}")
+        try:
+            win.set_default_icon_name("breeze")
+        except Exception:
+            pass
 
         # GTK4 has no window menu bar. The old top-left hamburger MenuButton
         # was removed; the header bar now carries only the theme picker
