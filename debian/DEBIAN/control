@@ -1,0 +1,14 @@
+Package: breeze
+Version: 0.9.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-vte-3.91
+Maintainer: luke <luke@localhost>
+Description: Breeze - a lightweight Linux terminal with tabs, themes and transparency
+ Breeze is a lightweight Linux terminal built with GTK4 and VTE 3.91.
+ Features: multiple independent terminal tabs, 106 color themes,
+ integrated music player bar, system stats strip, in-terminal search,
+ window transparency, local network scanner (IP/hostname/MAC).
+ .
+ No pip dependencies: uses system GTK4/VTE via PyGObject.

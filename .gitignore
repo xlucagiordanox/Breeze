@@ -14,3 +14,5 @@ venv/
 
 # OS
 .DS_Store
+# Debian packaging artifacts
+*.deb
