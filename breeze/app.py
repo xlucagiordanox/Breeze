@@ -2,17 +2,27 @@
 
 Architecture
 ------------
-- One Gtk.Application window holds a Gtk.Notebook (tabs).
+- One Gtk.Application window holds a Gtk.Notebook (tabs) inside a
+  vertical container; an optional breeze.music.MusicBar sits below the
+  notebook as a status bar (guarded: a missing/broken music module never
+  breaks the terminal).
 - Each tab is a Vte.Terminal running its own PTY shell instance, so tabs are
   fully independent terminals sharing one window (and one opacity setting).
 - Themes are applied by building an ANSI palette + default colors from
   breeze.themes and pushing them into every Vte.Terminal.
+- Theme selection UI: a 'palette' button on the header bar (pack_end) opens
+  a Gtk.Popover listing every theme as a color-combination row (name +
+  palette swatches); selecting a row applies it immediately.
+- There is no application menu: GTK4 has no menu bar, and the old top-left
+  hamburger MenuButton was removed. All Gio actions and keyboard shortcuts
+  (Ctrl+Shift+T etc.) still work; the header bar keeps only the theme
+  picker button plus the standard window control buttons.
 - Window transparency is done with a Gtk4 surface opacity approach:
   we use a Gtk.Window with CSS-backed background and set the surface
   opacity via "opacity" property when available, falling back to a
   translucent background color on compositors without surface opacity.
-- i18n: all menu labels come from breeze.locales.t(); default language is
-  English (breeze/locales/en.json).
+- i18n: user-visible labels come from breeze.locales.t(); default language
+  is English (breeze/locales/en.json).
 
 Key bindings
 ------------
@@ -24,7 +34,9 @@ Key bindings
 - Ctrl+L         reset (clear) terminal
 """
 
+import getpass
 import os
+import socket
 import sys
 
 import gi
@@ -37,9 +49,39 @@ from gi.repository import GLib, Gdk, Gio, Gtk, Vte, Pango  # noqa: E402
 
 from breeze import config as cfg_mod
 from breeze import locales
+from breeze import prefs as prefs_mod
+from breeze import search as search_mod
 from breeze import themes as themes_mod
 
+# Optional extra themes (owned by another agent): guard the import so a
+# missing/broken breeze.themes_extra never prevents the terminal from
+# starting. Importing it registers 100 additional themes into themes_mod.
+try:
+    from breeze import themes_extra  # noqa: F401
+except Exception:  # pragma: no cover - module may not exist yet
+    pass
+
+# Optional music bar (owned by another agent): guard the import so a
+# missing/broken breeze.music never prevents the terminal from starting.
+try:
+    from breeze import music as music_mod
+except Exception:  # pragma: no cover - module may not exist yet
+    music_mod = None
+
 APP_ID = "io.github.xlucagiordanox.Breeze"
+
+
+def _user_host_label() -> str:
+    """Return 'nomeutentedellasessione@hostlocale' for the window title."""
+    try:
+        user = getpass.getuser()
+    except Exception:
+        user = os.environ.get("USER") or "unknown"
+    try:
+        host = socket.gethostname().split(".")[0]
+    except Exception:
+        host = "unknown"
+    return f"{user}@{host}"
 
 
 class TerminalTab(Gtk.Box):
@@ -57,6 +99,7 @@ class TerminalTab(Gtk.Box):
 
         # --- VTE terminal widget -------------------------------------
         self.terminal = Vte.Terminal()
+        self.search = search_mod.TerminalSearch(self.terminal)
         self.terminal.set_scrollback_lines(self.cfg["scrollback_lines"])
         self.terminal.set_scroll_on_output(True)
         self.terminal.set_scroll_on_keystroke(True)
@@ -76,44 +119,46 @@ class TerminalTab(Gtk.Box):
     def _spawn(self, shell: str) -> None:
         """Spawn the PTY for this terminal instance.
 
-        Tries several spawn_async signatures since VTE bindings vary across
-        versions: first with child_setup=None, then with an empty spawn-flags
-        call, and finally with a full environment list.
+        Uses spawn_sync: its signature is stable across VTE versions and
+        avoids the spawn_async binding quirks of some VTE builds (which
+        segfault or reject positional args). The child PID is watched via
+        a GLib child-watch so the tab closes when the shell exits.
         """
         home = os.environ.get("HOME", os.path.expanduser("~"))
-        env_list = [f"{k}={v}" for k, v in os.environ.items()]
-
-        attempts = (
-            # (envv, child_setup, timeout, cancellable, callback, user_data)
-            ([], None, -1, None, self._on_spawn_finished, None),
-            ([], None, -1, None, self._on_spawn_finished, b""),
-            (env_list, None, -1, None, self._on_spawn_finished, None),
-            (env_list, None, -1, None, self._on_spawn_finished, b""),
-        )
-        last_exc = None
-        for envv, child_setup, timeout, cancellable, callback, user_data in attempts:
-            try:
-                self.terminal.spawn_async(
-                    Vte.PtyFlags.DEFAULT,
-                    home,
-                    [shell],
-                    envv,
-                    GLib.SpawnFlags.DEFAULT,
-                    child_setup,
-                    timeout,
-                    cancellable,
-                    callback,
-                    user_data,
-                )
-                return
-            except TypeError as exc:
-                last_exc = exc
-                continue
-        # All signatures failed: show a dialog and keep the tab alive.
+        envv = [f"{k}={v}" for k, v in os.environ.items()]
         try:
-            self.show_error_dialog(f"Cannot spawn shell: {last_exc}")
+            _ok, pid = self.terminal.spawn_sync(
+                Vte.PtyFlags.DEFAULT,
+                home,
+                [shell],
+                envv,
+                GLib.SpawnFlags.DEFAULT,
+                None,  # child_setup
+                None,  # child_setup_data
+                None,  # cancellable
+            )
+            self._child_pid = pid
+            self._watch_child(pid)
+        except Exception as exc:  # pragma: no cover - environment dependent
+            try:
+                self.show_error_dialog(f"Cannot spawn shell: {exc}")
+            except Exception:
+                pass
+
+    def _watch_child(self, pid: int) -> None:
+        """Close the tab when the shell process exits.
+
+        Uses GLib.child_watch_add on the spawned PID.
+        """
+        try:
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid,
+                                 self._on_child_exit, None)
         except Exception:
             pass
+
+    def _on_child_exit(self, _pid, _status, _user_data):
+        """GLib child-watch callback: shell exited, remove the tab."""
+        GLib.idle_add(self.app.close_tab, self)
 
     def show_error_dialog(self, message: str) -> None:
         """Minimal error dialog (replaces missing GTK error helper)."""
@@ -222,6 +267,11 @@ class BreezeApp(Gtk.Application):
             "reset": self._vte_reset,
             "font_bigger": lambda *_: self._change_font(+1),
             "font_smaller": lambda *_: self._change_font(-1),
+            "search": self._search_start,
+            "next_match": self._search_next,
+            "previous_match": self._search_previous,
+            "stop_search": self._search_stop,
+            "preferences": self._show_preferences,
             "quit": self._quit,
             "about": self._show_about,
         }
@@ -252,65 +302,179 @@ class BreezeApp(Gtk.Application):
             locales.set_language(lang)
             self.cfg["language"] = lang
             cfg_mod.save_config(self.cfg)
-            # Rebuild the menu bar so labels refresh instantly.
-            self._rebuild_menu()
         return cb
 
-    def _build_menu_model(self):
-        """Build the GMenu model with translated labels (default: English)."""
-        menu = Gio.Menu()
+    # ------------------------------------------------------------------
+    # Theme picker (header bar popover)
+    # ------------------------------------------------------------------
 
-        file_section = Gio.Menu()
-        file_section.append(locales.t("new_tab"), "win.new_tab")
-        file_section.append(locales.t("close_tab"), "win.close_tab")
-        file_section.append(None)  # separator
-        file_section.append(locales.t("quit"), "win.quit")
-        menu.append_section(None, file_section)
+    def _build_theme_button(self):
+        """Create the 'palette' header button + theme list popover."""
+        # Icon fallback chain: prefer nicer symbolic icons; final fallback
+        # is a plain text label 'Themes' on the button.
+        candidates = (
+            "applications-graphics-symbolic",
+            "document-edit-symbolic",
+            "view-more-symbolic",
+            "open-menu-symbolic",
+        )
+        icon_name = None
+        try:
+            icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+            if icon_theme is not None:
+                for candidate in candidates:
+                    if icon_theme.has_icon(candidate):
+                        icon_name = candidate
+                        break
+        except Exception:
+            pass
+        if icon_name is not None:
+            button = Gtk.Button.new_from_icon_name(icon_name)
+        else:
+            button = Gtk.Button(label="Themes")
+        button.add_css_class("flat")
+        button.set_tooltip_text(locales.t("theme"))
 
-        edit_section = Gio.Menu()
-        edit_section.append(locales.t("copy"), "win.copy")
-        edit_section.append(locales.t("paste"), "win.paste")
-        edit_section.append(locales.t("select_all"), "win.select_all")
-        menu.append_section(None, edit_section)
+        popover = Gtk.Popover()
+        popover.set_parent(button)
+        popover.set_autohide(True)
+        popover.set_has_arrow(False)
+        button.connect("clicked", lambda *_: self._toggle_theme_popover())
+        self._theme_popover = popover
 
-        view_section = Gio.Menu()
-        view_section.append(locales.t("next_tab"), "win.next_tab")
-        view_section.append(locales.t("previous_tab"), "win.previous_tab")
-        view_section.append(None)
-        view_section.append(locales.t("font_size_increase"), "win.font_bigger")
-        view_section.append(locales.t("font_size_decrease"), "win.font_smaller")
-        view_section.append(locales.t("reset"), "win.reset")
-        view_section.append(None)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_propagate_natural_height(True)
+        try:
+            scroller.set_max_content_height(360)
+        except Exception:
+            pass
 
-        # Theme submenu (radio-style actions).
-        theme_menu = Gio.Menu()
+        self._theme_list = Gtk.ListBox()
+        self._theme_list.add_css_class("navigation-sidebar")
+        self._theme_list.connect("row-activated", self._on_theme_row_activated)
+        self._theme_rows: dict[str, Gtk.ListBoxRow] = {}
+
         for tid in themes_mod.list_themes():
-            theme_menu.append(themes_mod.get_theme(tid)["name"],
-                              f"win.theme-{tid}")
-        theme_section = Gio.Menu()
-        theme_section.append_submenu(locales.t("theme"), theme_menu)
-        view_section.append_section(None, theme_section)
+            theme = themes_mod.get_theme(tid)
+            row = self._make_theme_row(tid, theme)
+            self._theme_list.append(row)
+            self._theme_rows[tid] = row
 
-        # Language submenu.
-        lang_menu = Gio.Menu()
-        for lang in locales.available_languages():
-            lang_menu.append(lang.upper(), f"win.lang-{lang}")
-        lang_section = Gio.Menu()
-        lang_section.append_submenu(locales.t("language"), lang_menu)
-        view_section.append_section(None, lang_section)
+        scroller.set_child(self._theme_list)
+        popover.set_child(scroller)
+        self._refresh_theme_picker_active()
+        return button
 
-        menu.append_section(None, view_section)
+    def _make_theme_row(self, tid, theme):
+        """One theme picker row: name label + palette swatch drawing."""
+        row = Gtk.ListBoxRow()
+        row.set_activatable(True)
 
-        help_section = Gio.Menu()
-        help_section.append(locales.t("about"), "win.about")
-        menu.append_section(None, help_section)
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
 
-        return menu
+        label = Gtk.Label(label=theme["name"])
+        label.set_halign(Gtk.Align.START)
+        label.set_hexpand(True)
+        box.append(label)
 
-    def _rebuild_menu(self):
-        """Replace the menu model so labels refresh instantly on language change."""
-        if getattr(self, "_menu_button", None) is not None:
-            self._menu_button.set_menu_model(self._build_menu_model())
+        swatch = self._make_swatch(theme)
+        box.append(swatch)
+
+        check = Gtk.Label(label="")
+        check.add_css_class("breeze-theme-check")
+        box.append(check)
+        row._check_label = check
+
+        row.set_child(box)
+        row._theme_id = tid
+        return row
+
+    def _make_swatch(self, theme):
+        """Small DrawingArea drawing palette colors as circles."""
+        # Pick up to 6 representative palette colors (ANSI indices).
+        picks = [theme["bg"], theme["fg"], theme["accent"]]
+        for idx in (1, 2, 3, 4, 6):
+            try:
+                color = theme["palette"][idx]
+                if color not in picks:
+                    picks.append(color)
+            except Exception:
+                break
+        picks = picks[:6]
+
+        area = Gtk.DrawingArea()
+        area.set_size_request(6 * 16, 16)
+        area.set_draw_func(self._draw_swatch, picks)
+        return area
+
+    def _draw_swatch(self, area, cr, width, height, colors):
+        """Draw the color circles for a theme row."""
+        try:
+            n = len(colors)
+            if n == 0:
+                return
+            d = min(height, width / n)
+            for i, color in enumerate(colors):
+                rgba = Gdk.RGBA()
+                if not rgba.parse(color):
+                    continue
+                cr.arc(d * (i + 0.5), height / 2.0, d * 0.42, 0, 2.0 * 3.14159265)
+                cr.set_source_rgba(rgba.red, rgba.green, rgba.blue, rgba.alpha)
+                cr.fill()
+        except Exception:
+            pass
+
+    def _toggle_theme_popover(self):
+        pop = getattr(self, "_theme_popover", None)
+        if pop is None:
+            return
+        try:
+            if pop.get_visible():
+                pop.popdown()
+            else:
+                self._refresh_theme_picker_active()
+                pop.popup()
+        except Exception:
+            pass
+
+    def _on_theme_row_activated(self, _list_box, row):
+        tid = getattr(row, "_theme_id", None)
+        if tid is None:
+            return
+        self._apply_theme(tid)
+        try:
+            self._theme_popover.popdown()
+        except Exception:
+            pass
+
+    def _refresh_theme_picker_active(self):
+        """Mark the active theme row (checkmark + highlighted class)."""
+        rows = getattr(self, "_theme_rows", None)
+        if not rows:
+            return
+        current = self.cfg.get("theme")
+        for tid, row in rows.items():
+            active = tid == current
+            try:
+                if active:
+                    row.add_css_class("breeze-theme-active")
+                    row.add_css_class("breeze-theme-active-row")
+                    check = getattr(row, "_check_label", None)
+                    if check is not None:
+                        check.set_text("\u2713")
+                else:
+                    row.remove_css_class("breeze-theme-active")
+                    row.remove_css_class("breeze-theme-active-row")
+                    check = getattr(row, "_check_label", None)
+                    if check is not None:
+                        check.set_text("")
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # Window construction
@@ -320,22 +484,53 @@ class BreezeApp(Gtk.Application):
         win = Gtk.ApplicationWindow(application=self)
         w, h = self.cfg["window_size"]
         win.set_default_size(int(w), int(h))
-        win.set_title("Breeze")
+        win.set_title(f"Breeze - {_user_host_label()}")
 
-        # GTK4 has no window menu bar: build a GMenu and show it inside a
-        # Gtk.HeaderBar via a MenuButton (labels come from breeze.locales).
+        # GTK4 has no window menu bar. The old top-left hamburger MenuButton
+        # was removed; the header bar now carries only the theme picker
+        # button (pack_end) plus the standard window control buttons.
         header = Gtk.HeaderBar()
         header.set_show_title_buttons(True)
-        menu_button = Gtk.MenuButton()
-        menu_button.set_icon_name("open-menu-symbolic")
-        menu_button.set_menu_model(self._build_menu_model())
-        self._menu_button = menu_button
-        header.pack_start(menu_button)
+        try:
+            header.pack_end(self._build_theme_button())
+        except Exception:
+            # Never let a broken theme picker prevent the window opening.
+            pass
         win.set_titlebar(header)
 
+        # Main content: notebook on top, optional music bar below. The bar
+        # lives in the window-level container, so it survives tab close/open.
+        container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.notebook = Gtk.Notebook()
         self.notebook.set_scrollable(True)
-        win.set_child(self.notebook)
+        self.notebook.set_vexpand(True)
+        container.append(self.notebook)
+
+        self.music_bar = self._build_music_bar()
+        if self.music_bar is not None:
+            container.append(self.music_bar)
+
+        win.set_child(container)
+
+        # "+" button next to the tab strip to add new tabs.
+        self._new_tab_button = Gtk.Button.new_from_icon_name("list-add-symbolic")
+        self._new_tab_button.add_css_class("flat")
+        self._new_tab_button.set_tooltip_text("New tab (Ctrl+Shift+T)")
+        self._new_tab_button.connect("clicked", lambda *_: self.add_new_tab())
+        # Pack the button after the tab bar inside the notebook header.
+        try:
+            header = self.notebook.get_first_child()
+            while header is not None:
+                nxt = header.get_next_sibling()
+                if isinstance(header, Gtk.Box) and header.get_orientation() == Gtk.Orientation.HORIZONTAL:
+                    header.append(self._new_tab_button)
+                    break
+                header = nxt
+            else:
+                # Fallback: no accessible header — the action/accelerator remains.
+                self._new_tab_button = None
+        except Exception:
+            self._new_tab_button = None
 
         # Keyboard shortcuts.
         self._install_shortcuts(win)
@@ -358,7 +553,9 @@ class BreezeApp(Gtk.Application):
             ("<Primary><Shift>v", "win.paste"),
             ("<Primary>equal", "win.font_bigger"),
             ("<Primary>minus", "win.font_smaller"),
+            ("<Primary><Shift>f", "win.search"),
             ("<Primary>l", "win.reset"),
+            ("<Primary>comma", "win.preferences"),
             ("<Primary>q", "win.quit"),
         ]
         for accel, action_name in shortcuts:
@@ -380,7 +577,7 @@ class BreezeApp(Gtk.Application):
     def add_new_tab(self):
         self._tab_counter += 1
         tab = TerminalTab(self, title=locales.t("window_title_tab_template",
-                                                n=self._tab_counter))
+                                                n=self.notebook.get_n_pages() + 1))
         tab.apply_theme(themes_mod.get_theme(self.cfg["theme"]))
         tab.set_font(self.cfg["font"])
         tab.apply_opacity(self.cfg["opacity"])
@@ -389,6 +586,7 @@ class BreezeApp(Gtk.Application):
         self.notebook.set_current_page(idx)
         tab.terminal.grab_focus()
         self._update_window_title()
+        self._renumber_tabs()
 
     def close_tab(self, tab):
         """Remove a tab; called by VTE when the child shell exits."""
@@ -405,14 +603,16 @@ class BreezeApp(Gtk.Application):
                 self.notebook.remove_page(page)
             elif hasattr(self.notebook, "disconnect_page"):
                 self.notebook.disconnect_page(page)
+            self._renumber_tabs()
         if self.notebook.get_n_pages() == 0:
             # Last tab closed: quit the app.
             self._quit()
 
     def _current_tab(self):
-        if self.notebook is None or self.notebook.get_n_pages() == 0:
+        notebook = getattr(self, "notebook", None)
+        if notebook is None or notebook.get_n_pages() == 0:
             return None
-        return self.notebook.get_nth_page(self.notebook.get_current_page())
+        return notebook.get_nth_page(notebook.get_current_page())
 
     def action_new_tab(self, *_):
         self.add_new_tab()
@@ -438,13 +638,62 @@ class BreezeApp(Gtk.Application):
             self._current_tab().terminal.grab_focus()
 
     def _update_window_title(self):
-        if self.window is None or self.notebook is None:
+        if self.window is None:
             return
-        n = self.notebook.get_n_pages()
-        if n == 0:
-            self.window.set_title("Breeze")
-        else:
-            self.window.set_title(f"Breeze — {locales.t('terminal')} ({n})")
+        self.window.set_title(f"Breeze - {_user_host_label()}")
+
+    def _renumber_tabs(self):
+        """Keep tab labels consecutive starting at 1 (Session 1, 2, ...)."""
+        if self.notebook is None:
+            return
+        for i in range(self.notebook.get_n_pages()):
+            page = self.notebook.get_nth_page(i)
+            label = getattr(page, "_label", None)
+            if label is not None:
+                page.title = locales.t("window_title_tab_template", n=i + 1)
+                label.set_text(page.title)
+
+    # ------------------------------------------------------------------
+    # Search / preferences actions
+    # ------------------------------------------------------------------
+
+    def _search_start(self, *_):
+        tab = self._current_tab()
+        if tab:
+            tab.search.start()
+
+    def _search_next(self, *_):
+        tab = self._current_tab()
+        if tab:
+            tab.search.next_match()
+
+    def _search_previous(self, *_):
+        tab = self._current_tab()
+        if tab:
+            tab.search.previous_match()
+
+    def _search_stop(self, *_):
+        tab = self._current_tab()
+        if tab:
+            tab.search.stop()
+
+    def _show_preferences(self, *_):
+        def on_change(key, value):
+            self.cfg[key] = value
+            cfg_mod.save_config(self.cfg)
+            # Apply live for keys that affect rendering.
+            if key == "theme":
+                self._apply_theme(value)
+            elif key == "opacity":
+                self._apply_opacity(value)
+            elif key == "language":
+                locales.set_language(value)
+            elif key == "font":
+                tab = self._current_tab()
+                if tab:
+                    tab.set_font(value)
+
+        prefs_mod.show_preferences(self.window, self.cfg, on_change)
 
     # ------------------------------------------------------------------
     # VTE actions
@@ -496,7 +745,59 @@ class BreezeApp(Gtk.Application):
         tab = self._current_tab()
         if tab:
             tab.apply_theme(theme)
+        self._apply_music_bar_theme(theme)
+        self._refresh_theme_picker_active()
         self._apply_opacity(self.cfg["opacity"])
+
+    def _build_music_bar(self):
+        """Create the bottom MusicBar; returns None when music is unusable.
+
+        Every step is guarded: a missing/broken breeze.music module must
+        never break the terminal.
+        """
+        if music_mod is None:
+            return None
+        try:
+            bar = music_mod.MusicBar()
+            bar.add_css_class("breeze-music-bar")
+            try:
+                folder = music_mod.default_folder()
+            except Exception:
+                folder = ""
+            if folder:
+                try:
+                    bar.load_folder(folder)
+                except Exception:
+                    pass
+            return bar
+        except Exception:
+            return None
+
+    def _apply_music_bar_theme(self, theme):
+        """Push theme colors into the music bar, if present."""
+        bar = getattr(self, "music_bar", None)
+        if bar is None:
+            return
+        try:
+            setter = getattr(bar, "set_theme_colors", None)
+            if callable(setter):
+                setter(theme)
+                return
+        except Exception:
+            pass
+        # Fallback: give the bar a themed CSS background via accent color.
+        try:
+            provider = Gtk.CssProvider()
+            provider.load_from_string(
+                f".breeze-music-bar {{ background: alpha({theme['accent']}, 0.12); }}"
+            )
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+        except Exception:
+            pass
 
     def _apply_opacity(self, opacity):
         """Apply window transparency.
@@ -551,6 +852,16 @@ class BreezeApp(Gtk.Application):
             cfg_mod.save_config(self.cfg)
         except Exception:
             pass
+        # Unparent the theme popover so GTK doesn't warn about leftover
+        # children when the header button is finalized.
+        try:
+            pop = getattr(self, "_theme_popover", None)
+            if pop is not None:
+                pop.popdown()
+                pop.set_parent(None)
+                self._theme_popover = None
+        except Exception:
+            pass
         return False  # allow default close behavior
 
     def _install_css(self):
@@ -558,6 +869,16 @@ class BreezeApp(Gtk.Application):
         provider.load_from_string("""
             notebook header tab { padding: 4px 10px; }
             notebook header tab:checked { background: alpha(@accent_bg_color, 0.25); }
+            .breeze-music-bar {
+                padding: 2px 8px;
+                background: alpha(@accent_bg_color, 0.12);
+                border-top: 1px solid alpha(@borders, 0.6);
+            }
+            row.breeze-theme-active { background: alpha(@accent_bg_color, 0.25); }
+            row.breeze-theme-active-row {
+                border-left: 3px solid @accent_bg_color;
+                background: alpha(@accent_bg_color, 0.18);
+            }
         """)
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(),
@@ -569,9 +890,14 @@ class BreezeApp(Gtk.Application):
 def tab_label_widget(tab):
     """Build the notebook tab label: title + close button."""
     box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    box.add_css_class("breeze-tab-label")
 
     label = Gtk.Label(label=tab.title or "Tab")
-    label.set_ellipsize(3)  # PRIORITY_END-ish
+    label.set_hexpand(False)
+    label.set_halign(Gtk.Align.START)
+    label.set_size_request(100, -1)
+    # Keep a reference so the label can be renumbered when tabs close.
+    tab._label = label
     box.append(label)
 
     btn = Gtk.Button.new_from_icon_name("window-close-symbolic")

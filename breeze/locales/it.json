@@ -20,7 +20,7 @@
   "quit": "Esci",
   "about": "Informazioni",
   "terminal": "Terminale",
-  "window_title_tab_template": "Scheda {n}",
+  "window_title_tab_template": "Sessione {n}",
   "confirm_close_tab": "Chiudere questa scheda?",
   "search": "Cerca",
   "font_size_increase": "Aumenta dimensione carattere",

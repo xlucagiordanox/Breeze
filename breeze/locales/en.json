@@ -20,7 +20,7 @@
   "quit": "Quit",
   "about": "About",
   "terminal": "Terminal",
-  "window_title_tab_template": "Tab {n}",
+  "window_title_tab_template": "Session {n}",
   "confirm_close_tab": "Close this tab?",
   "search": "Search",
   "font_size_increase": "Increase Font Size",

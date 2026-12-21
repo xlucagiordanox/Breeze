@@ -53,7 +53,6 @@ def on_activate(app):
 
         # Language switch should not raise.
         locales.set_language("it")
-        app._rebuild_menu()
         locales.set_language("en")
         check("language switch ok", True)
 

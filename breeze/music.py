@@ -1,0 +1,954 @@
+"""Breeze music support: a pure-GStreamer player backend and its GTK4 UI bar.
+
+Public contract:
+
+    class MusicPlayer -- pure GStreamer pipeline wrapper, NO GTK widgets.
+        - Uses a Gst.ElementFactory.make('playbin') pipeline; the audio sink
+          is auto-selected by playbin (pulsesink / pipewiresink / autosink).
+        - Methods:
+              load(path) -> bool      # False on failure, never raises
+              play(), pause(), resume(), stop()
+              next_track(), previous_track()
+              set_volume(float 0..1)
+        - Properties:
+              tracks: list[str]            # absolute file paths (the queue)
+              current_index: int | None
+              is_playing: bool
+              title: str                   # current track basename, no extension
+        - Signals via callback:
+              player.on_state_change = callable(state: str)
+                  state in {'stopped', 'playing', 'paused'}
+              player.on_track_change = callable(index: int | None)
+        - The GStreamer bus is watched with bus.add_watch() bound to the
+          default GLib main context, so it is compatible with the GTK4 main
+          loop. Handled messages: EOS (auto-advance and keep playing, or
+          stop on the last track), ERROR (log and stop), STATE_CHANGED
+          (state sync, only for the top-level playbin's own transitions).
+        - stop() resets to start-of-current-track and sets state 'stopped'
+          WITHOUT advancing the queue.
+        - Loop: when queue playback reaches the end of the last track (EOS or
+          next_track), playback wraps around to the first track and keeps
+          playing when a queue with more than one track is loaded (single
+          tracks and single-track queues behave as before: stop at end).
+        - If GStreamer is unavailable (import error) the module still imports
+          and MusicPlayer.play() returns False.
+
+    class MusicBar(Gtk.Box) -- UI widget embedded under the terminal notebook.
+        - Horizontal Gtk.Box with CSS class 'breeze-musicbar'.
+        - Left-to-right: open-file button (icon
+          'document-open-symbolic', falling back to 'media-optical' when the
+          former is missing from the icon theme; tooltip 'Open audio file'),
+          previous-track button ('media-skip-backward-symbolic'), play/pause
+          toggle button ('media-playback-start-symbolic' /
+          'media-playback-pause-symbolic', swaps icon on state change), stop
+          button ('media-playback-stop-symbolic'), next-track button
+          ('media-skip-forward-symbolic'), and an ellipsized track label
+          showing the current track title or 'No track loaded'.
+        - All buttons use add_css_class('flat').
+        - Methods:
+              load_folder(path) -> int  # scan folder for audio files whose
+                                        # extension is in AUDIO_EXTENSIONS
+                                        # (case insensitive -- the extension
+                                        # whitelist is the supported-format
+                                        # contract: GStreamer may decode more,
+                                        # but files with unlisted extensions
+                                        # are deliberately not queued), sort
+                                        # by basename, populate the player
+                                        # queue, update label to '0/N tracks'
+                                        # or keep the current selection;
+                                        # return number of tracks found;
+                                        # tolerate a nonexistent folder
+                                        # (return 0, no crash)
+              load_file(path) -> bool  # queue EVERY audio file in *path*'s
+                                       # parent directory (AUDIO_EXTENSIONS
+                                       # whitelist, case-insensitive, sorted
+                                       # by basename) with *path* as the
+                                       # current track, then start playback;
+                                       # False on bad path. This is the
+                                       # primary queue-population path.
+              play(), pause(), stop(), next_track(), previous_track()
+              set_folder_path(path), folder_path() -> str
+              buttons() -> list          # [open-file, prev, playpause,
+                                        #  stop, next]
+              current_title() -> str
+        - The open-file button opens a Gtk.FileDialog filtered with a
+          Gtk.FileFilter carrying one pattern per AUDIO_EXTENSIONS entry;
+          on file chosen -> load_file (which queues the file's whole parent
+          directory, so next-track works across all audio files there).
+        - Safe to construct headless (no display) as long as it is not
+          presented; display-dependent calls are guarded with try/except.
+        - on_state_change updates the play/pause icon; on_track_change updates
+          the track label.
+
+    Persistence helpers (module level, no GTK):
+        default_folder() -> str
+            Folder to auto-load on startup: $BREEZE_MUSIC_DIR if set and a
+            directory, else ~/Music if it is a directory, else ''.
+        A module-level logger writes warnings to
+        /home/luke/.config/breeze/music_errors.log (dir created, append
+        mode; never crashes if unwritable).
+
+Only gi/GStreamer and the stdlib are used. No external dependencies.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any, Callable, List, Optional
+
+# ---------------------------------------------------------------------------
+# Optional GI imports. The module MUST stay importable even when GTK or
+# GStreamer typelibs are missing, so everything is guarded.
+# ---------------------------------------------------------------------------
+
+_HAVE_GTK = False
+_HAVE_GST = False
+
+try:  # pragma: no cover - depends on the runtime environment
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib, Gtk
+    try:
+        from gi.repository import Gdk
+    except Exception:
+        Gdk = None  # type: ignore[assignment]
+
+    _HAVE_GTK = True
+except Exception:  # gi or the Gtk 4.0 typelib is unavailable
+    Gtk = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    Gdk = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - depends on the runtime environment
+    import gi
+
+    gi.require_version("Gst", "1.0")
+    from gi.repository import Gst
+
+    _HAVE_GST = True
+except Exception:
+    Gst = None  # type: ignore[assignment]
+
+try:  # Pango is needed only for label ellipsization
+    import gi
+
+    gi.require_version("Pango", "1.0")
+    from gi.repository import Pango
+
+    _HAVE_PANGO = True
+except Exception:
+    Pango = None  # type: ignore[assignment]
+    _HAVE_PANGO = False
+
+
+# ---------------------------------------------------------------------------
+# Logging: warnings go to ~/.config/breeze/music_errors.log, append mode.
+# Never crashes when the file/directory is unwritable.
+# ---------------------------------------------------------------------------
+
+_LOG_PATH = os.path.join(os.path.expanduser("~"), ".config", "breeze",
+                         "music_errors.log")
+
+log = logging.getLogger("breeze.music")
+log.setLevel(logging.WARNING)
+if not log.handlers:
+    try:
+        os.makedirs(os.path.dirname(_LOG_PATH), exist_ok=True)
+        _handler = logging.FileHandler(_LOG_PATH, mode="a", encoding="utf-8")
+        _handler.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        log.addHandler(_handler)
+    except Exception:
+        # Unwritable config dir: keep the logger silent rather than crash.
+        log.addHandler(logging.NullHandler())
+
+# Audio file extensions accepted by MusicBar.load_folder / load_file and by
+# the open-file dialog filter (case-insensitive). This whitelist is the
+# documented supported-format contract: GStreamer may decode additional
+# formats, but files with extensions outside this set are deliberately not
+# queued by load_folder.
+AUDIO_EXTENSIONS = frozenset({
+    ".mp3", ".ogg", ".oga", ".flac", ".wav", ".m4a", ".aac", ".opus",
+    ".weba", ".wma", ".mka", ".m4b", ".m4p", ".3gp", ".amr", ".ac3",
+    ".eac3", ".ape", ".wv", ".tta", ".shn", ".mpc", ".ofr", ".ofs",
+})
+
+
+def _open_file_icon_name() -> str:
+    """Return 'document-open-symbolic' if present, else 'media-optical'.
+
+    Checks the default Gtk.IconTheme; falls back to 'document-open-symbolic'
+    when the icon theme cannot be queried (e.g. fully headless).
+    """
+    preferred = "document-open-symbolic"
+    if not _HAVE_GTK or Gdk is None:
+        return preferred
+    try:
+        icon_theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if icon_theme.has_icon(preferred):
+            return preferred
+    except Exception:
+        pass
+    return "media-optical"
+
+
+# ---------------------------------------------------------------------------
+# Persistence helpers (no GTK)
+# ---------------------------------------------------------------------------
+
+def default_folder() -> str:
+    """Return the folder to auto-load on startup.
+
+    $BREEZE_MUSIC_DIR if set and an existing directory, else ~/Music when it
+    is an existing directory, else ''.
+    """
+    env = os.environ.get("BREEZE_MUSIC_DIR", "")
+    if env and os.path.isdir(env):
+        return env
+    music_dir = os.path.join(os.path.expanduser("~"), "Music")
+    if os.path.isdir(music_dir):
+        return music_dir
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# MusicPlayer: pure GStreamer backend
+# ---------------------------------------------------------------------------
+
+class MusicPlayer:
+    """Playbin-based audio player with a queue, no GTK widgets.
+
+    See the module docstring for the exact public contract. When GStreamer is
+    unavailable every playback method degrades to a no-op and play() returns
+    False.
+    """
+
+    #: Possible state strings reported through on_state_change.
+    STATES = ("stopped", "playing", "paused")
+
+    def __init__(self) -> None:
+        self.tracks: List[str] = []
+        self.current_index: Optional[int] = None
+        self.on_state_change: Optional[Callable[[str], None]] = None
+        self.on_track_change: Optional[Callable[[Optional[int]], None]] = None
+
+        self._state = "stopped"
+        self._pipeline: Any = None
+        self._bus_watch_id: Optional[int] = None
+
+        if not _HAVE_GST:
+            log.warning("GStreamer unavailable; MusicPlayer runs inert")
+            return
+        try:
+            Gst.init(None)
+            self._pipeline = Gst.ElementFactory.make("playbin", "breeze-music")
+        except Exception as exc:  # defensive: never raise from the backend
+            log.warning("could not build playbin pipeline: %s", exc)
+            self._pipeline = None
+        if self._pipeline is None:
+            log.warning("playbin element missing; playback disabled")
+            return
+
+        try:
+            bus = self._pipeline.get_bus()
+            self._bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self._on_bus_message)
+        except Exception as exc:
+            log.warning("could not watch GStreamer bus: %s", exc)
+            self._bus_watch_id = None
+
+        # playbin's own bus carries STATE_CHANGED from child elements too; we
+        # only trust transitions of the top-level pipeline object.
+        self._pipeline.connect("notify::state", self._on_pipeline_state)
+
+    # -- public API ----------------------------------------------------
+
+    def load(self, path: str) -> bool:
+        """Load *path* as the current track. Returns False on failure.
+
+        Never raises. The path is added to the queue when unknown and becomes
+        the current track (state 'stopped'); nothing starts playing.
+        """
+        try:
+            path = os.path.abspath(path)
+            if not os.path.isfile(path):
+                return False
+            if path not in self.tracks:
+                self.tracks.append(path)
+            self.current_index = self.tracks.index(path)
+            self._set_uri(path)
+            self._set_state("stopped")
+            self._emit_track_change()
+            return True
+        except Exception as exc:
+            log.warning("load(%r) failed: %s", path, exc)
+            return False
+
+    def play(self) -> bool:
+        """Start (or resume) playback of the current track. False if inert."""
+        if self._pipeline is None:
+            return False
+        try:
+            if self.current_index is None:
+                if not self.tracks:
+                    return False
+                self._select(0)
+            # playbin in this GStreamer build silently drops a newly set
+            # 'uri' when driven NULL -> PLAYING in one go: reaching PLAYING
+            # resets the property to its previous value, so the pipeline
+            # keeps playing the PREVIOUS track (the "next-track button
+            # plays the same audio" bug). Park in NULL, re-arm the uri
+            # while READY, and only then go PLAYING.
+            if self.current_index is not None:
+                self._set_uri(self.tracks[self.current_index])
+            self._pipeline.set_state(Gst.State.NULL)
+            self._set_uri(self.tracks[self.current_index] if self.current_index is not None else "")
+            self._pipeline.set_state(Gst.State.PLAYING)
+            return True
+        except Exception as exc:
+            log.warning("play() failed: %s", exc)
+            return False
+
+    def pause(self) -> None:
+        """Pause playback (state 'paused')."""
+        if self._pipeline is None:
+            return
+        try:
+            self._pipeline.set_state(Gst.State.PAUSED)
+        except Exception as exc:
+            log.warning("pause() failed: %s", exc)
+
+    def resume(self) -> None:
+        """Resume playback after pause()."""
+        self.play()
+
+    def stop(self) -> None:
+        """Reset to start-of-current-track, state 'stopped', queue untouched."""
+        if self._pipeline is None:
+            self._set_state("stopped")
+            return
+        try:
+            # NULL releases the pipeline; READY re-arms it at track start.
+            self._pipeline.set_state(Gst.State.NULL)
+            self._pipeline.set_state(Gst.State.READY)
+        except Exception as exc:
+            log.warning("stop() failed: %s", exc)
+        self._set_state("stopped")
+
+    def next_track(self) -> bool:
+        """Advance the queue by one, wrapping to the start at the end.
+
+        The current track stops immediately and the new one starts playing
+        from the beginning, even when nothing was playing before.
+        """
+        if not self.tracks:
+            return False
+        if len(self.tracks) == 1:
+            return True
+        self._advance_locked(+1)
+        return True
+
+    def previous_track(self) -> bool:
+        """Move the queue back by one, wrapping to the end at the start.
+
+        The current track stops immediately and the new one starts playing
+        from the beginning.
+        """
+        if not self.tracks:
+            return False
+        if len(self.tracks) == 1:
+            return True
+        self._advance_locked(-1)
+        return True
+
+    def _advance_locked(self, delta: int) -> None:
+        """Shared wrap-around advance for next/previous buttons."""
+        if not self.tracks:
+            return
+        if self.current_index is None:
+            self.current_index = 0
+        else:
+            self.current_index = (self.current_index + delta) % len(self.tracks)
+        self._select(self.current_index, autostart=True)
+
+    def set_volume(self, value: float) -> None:
+        """Set playback volume, clamped to [0.0, 1.0]."""
+        if self._pipeline is None:
+            return
+        try:
+            vol = max(0.0, min(1.0, float(value)))
+            self._pipeline.set_property("volume", vol)
+        except Exception as exc:
+            log.warning("set_volume(%r) failed: %s", value, exc)
+
+    # -- properties ----------------------------------------------------
+
+    @property
+    def is_playing(self) -> bool:
+        """True while the pipeline reports the 'playing' state."""
+        return self._state == "playing"
+
+    @property
+    def title(self) -> str:
+        """Basename (without extension) of the current track, or ''."""
+        if self.current_index is None:
+            return ""
+        try:
+            return os.path.splitext(os.path.basename(self.tracks[self.current_index]))[0]
+        except (IndexError, TypeError):
+            return ""
+
+    # -- internals -----------------------------------------------------
+
+    def _select(self, index: int, autostart: bool = False) -> bool:
+        """Point current_index at *index* (clamped) and load that track.
+
+        The previous track stops immediately. Playback starts again when we
+        were already playing, or when *autostart* is True (used by the
+        next/previous buttons so selecting a track always starts it).
+
+        Setting the same URI on a PLAYING pipeline does NOT restart it, so
+        we always drop to NULL first and re-arm from READY before PLAYING.
+        """
+        if not self.tracks:
+            self.current_index = None
+            self._emit_track_change()
+            return False
+        index = max(0, min(index, len(self.tracks) - 1))
+        was_playing = self._state == "playing"
+        self.current_index = index
+        self._set_uri(self.tracks[index])
+        self._emit_track_change()
+        if was_playing or autostart:
+            try:
+                if self._pipeline is not None:
+                    self._pipeline.set_state(Gst.State.NULL)
+                    self._pipeline.set_state(Gst.State.READY)
+            except Exception:
+                pass
+            self.play()
+        else:
+            self._set_state("stopped")
+        return True
+
+    def _set_uri(self, path: str) -> None:
+        if self._pipeline is None:
+            return
+        self._pipeline.set_property("uri", Gst.filename_to_uri(path))
+
+    def _uri_is_loaded(self) -> bool:
+        """Cheap check that the pipeline still holds a URI."""
+        if self._pipeline is None or self.current_index is None:
+            return False
+        try:
+            return bool(self._pipeline.get_property("uri"))
+        except Exception:
+            return False
+
+    def _set_state(self, state: str) -> None:
+        if state == self._state:
+            return
+        self._state = state
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change(state)
+            except Exception as exc:
+                log.warning("on_state_change callback raised: %s", exc)
+
+    def _emit_track_change(self) -> None:
+        if self.on_track_change is not None:
+            try:
+                self.on_track_change(self.current_index)
+            except Exception as exc:
+                log.warning("on_track_change callback raised: %s", exc)
+
+    def _on_bus_message(self, bus: Any, message: Any) -> bool:
+        """GStreamer bus watch callback; keep watching (return True)."""
+        try:
+            mtype = message.type
+            if mtype == Gst.MessageType.EOS:
+                self._on_eos()
+            elif mtype == Gst.MessageType.ERROR:
+                err, debug = message.parse_error()
+                log.warning("GStreamer error: %s (%s)", err.message, debug or "")
+                self.stop()
+            elif mtype == Gst.MessageType.STATE_CHANGED:
+                # playbin's bus also carries STATE_CHANGED from child elements
+                # (decoders, sinks); their NULL transitions must not be
+                # mistaken for a stop of the whole pipeline. Only trust the
+                # top-level playbin's own transitions.
+                src = self._message_src(message)
+                if src is None or src is self._pipeline:
+                    _old, new, _pending = message.parse_state_changed()
+                    if new == Gst.State.PLAYING:
+                        self._set_state("playing")
+                    elif new == Gst.State.PAUSED:
+                        self._set_state("paused")
+                    else:
+                        self._set_state("stopped")
+        except Exception as exc:
+            log.warning("bus message handling failed: %s", exc)
+        return True
+
+    @staticmethod
+    def _message_src(message: Any) -> Any:
+        """Return the source element of a bus message, or None.
+
+        GI exposes this as the plain attribute `src` on current builds;
+        older builds use get_src(). Guard both so the callback never dies
+        with AttributeError (which would silently break EOS auto-advance).
+        """
+        try:
+            return message.src
+        except AttributeError:
+            pass
+        try:
+            fn = getattr(message, "get_src", None)
+            if callable(fn):
+                return fn()
+        except Exception:
+            pass
+        return None
+
+    def _on_pipeline_state(self, pipeline: Any, _param: Any) -> None:
+        """notify::state handler: mirror the top-level pipeline state.
+
+        The GStreamer bus also reports STATE_CHANGED for child elements
+        (decoders, sinks), whose NULL transitions must not be mistaken for
+        a stop of the whole pipeline. Only the pipeline's own 'state'
+        property drives our state string.
+        """
+        try:
+            new = pipeline.get_state(0)[1]
+        except Exception:
+            return
+        if new == Gst.State.PLAYING:
+            self._set_state("playing")
+        elif new == Gst.State.PAUSED:
+            self._set_state("paused")
+        else:
+            self._set_state("stopped")
+
+    def _on_eos(self) -> None:
+        """End of stream: advance the queue, wrapping cyclically.
+
+        With more than one track the queue loops forever (last track ->
+        first). A single-track queue stops at the end, as before.
+        """
+        if not self.tracks or self.current_index is None:
+            self.stop()
+            return
+        if len(self.tracks) > 1:
+            self._select((self.current_index + 1) % len(self.tracks))
+        else:
+            # Single track finished: reset the pipeline so the state stays
+            # 'stopped' (a parked-at-EOS pipeline still reports PLAYING).
+            self.stop()
+
+
+# ---------------------------------------------------------------------------
+# MusicBar: GTK4 UI widget
+# ---------------------------------------------------------------------------
+
+if _HAVE_GTK:
+
+    class MusicBar(Gtk.Box):
+        """Horizontal control bar for MusicPlayer, embedded in Breeze.
+
+        See the module docstring for the exact public contract.
+        """
+
+        def __init__(self) -> None:
+            super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.add_css_class("breeze-musicbar")
+
+            self._player = MusicPlayer()
+            self._folder_path = ""
+
+            self._file_btn = Gtk.Button.new_from_icon_name(_open_file_icon_name())
+            self._file_btn.set_tooltip_text("Open audio file")
+            self._prev_btn = Gtk.Button.new_from_icon_name("media-skip-backward-symbolic")
+            self._playpause_btn = Gtk.Button.new_from_icon_name("media-playback-start-symbolic")
+            self._stop_btn = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
+            self._next_btn = Gtk.Button.new_from_icon_name("media-skip-forward-symbolic")
+
+            for btn in self.buttons():
+                btn.add_css_class("flat")
+
+            self._label = Gtk.Label(label="No track loaded")
+            self._label.set_hexpand(True)
+            self._label.set_halign(Gtk.Align.START)
+            if _HAVE_PANGO:
+                self._label.set_ellipsize(Pango.EllipsizeMode.END)
+
+            # Volume slider (Gtk.Scale with horizontal orientation)
+            self._volume_scale = Gtk.Scale.new(Gtk.Orientation.HORIZONTAL, Gtk.Adjustment.new(1.0, 0.0, 1.0, 0.01, 0.1, 0.0))
+            self._volume_scale.set_draw_value(False)
+            self._volume_scale.set_tooltip_text("Volume")
+            self._volume_scale.connect("value-changed", self._on_volume_changed)
+
+            self.append(self._file_btn)
+            self.append(self._prev_btn)
+            self.append(self._playpause_btn)
+            self.append(self._stop_btn)
+            self.append(self._next_btn)
+            self.append(self._label)
+            self.append(self._volume_scale)
+
+            self._file_btn.connect("clicked", self._on_file_clicked)
+            self._prev_btn.connect("clicked", lambda *_: self.previous_track())
+            self._playpause_btn.connect("clicked", self._on_playpause_clicked)
+            self._stop_btn.connect("clicked", lambda *_: self.stop())
+            self._next_btn.connect("clicked", lambda *_: self.next_track())
+
+            self._player.on_state_change = self._on_state_change
+            self._player.on_track_change = self._on_track_change
+
+        # -- public API ------------------------------------------------
+
+        @property
+        def player(self) -> MusicPlayer:
+            """The underlying MusicPlayer instance."""
+            return self._player
+
+        def load_folder(self, path: str) -> int:
+            """Scan *path* for audio files, queue them, update the label.
+
+            Extensions are matched case-insensitively; files are sorted by
+            basename. Returns the number of tracks found; a nonexistent or
+            unreadable folder yields 0 without raising.
+            """
+            files = self._scan_audio_files(path)
+            n = self._set_queue(files)
+            if n:
+                self._set_label_text("0/%d tracks" % n)
+            return n
+
+        def load_file(self, path: str) -> bool:
+            """Queue every audio file of *path*'s parent directory, play *path*.
+
+            The queue is replaced by all audio files found in the parent
+            directory of *path* (AUDIO_EXTENSIONS whitelist, case-insensitive,
+            sorted by basename) with *path* as the current track, then
+            playback starts. This makes the next/previous-track buttons work
+            across all audio files in that folder. Returns True when playback
+            started; never raises.
+            """
+            if not path:
+                return False
+            full = os.path.abspath(path)
+            if not os.path.isfile(full):
+                log.warning("load_file: not a file: %r", path)
+                return False
+            files = self._scan_audio_files(os.path.dirname(full)) or [full]
+            self._set_queue(files)
+            self._player.current_index = self._player.tracks.index(full)
+            self._player.on_track_change(self._player.current_index)
+            if self._player.load(full):
+                self.play()
+                return True
+            # Playback inert (no GStreamer): keep the queue/label consistent.
+            self._player.current_index = self._player.tracks.index(full)
+            self._player.on_track_change(self._player.current_index)
+            return False
+
+        def _scan_audio_files(self, folder: str) -> List[str]:
+            """Absolute paths of *folder*'s audio files, sorted by basename.
+
+            Extension matching is case-insensitive against AUDIO_EXTENSIONS.
+            An empty list is returned for a missing/unreadable folder.
+            """
+            if not folder:
+                return []
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                return []
+            files: List[str] = []
+            for entry in entries:
+                try:
+                    if not entry.is_file():
+                        continue
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext in AUDIO_EXTENSIONS:
+                        files.append(os.path.abspath(entry.path))
+                except OSError:
+                    continue
+            files.sort(key=lambda p: os.path.basename(p).lower())
+            return files
+
+        def _set_queue(self, files: List[str]) -> int:
+            """Replace the player queue with *files* and update the label.
+
+            Returns the number of tracks queued. No track is selected
+            (current_index is None) until the user starts playback.
+            """
+            self._player.tracks = list(files)
+            self._player.current_index = None
+            self._player.on_track_change = self._on_track_change
+            n = len(files)
+            if n:
+                self._set_label_text("0/%d tracks" % n)
+            else:
+                self._set_label_text("No track loaded")
+            return n
+
+        def play(self) -> bool:
+            """Start/resume playback. Returns False when playback is inert."""
+            return self._player.play()
+
+        def pause(self) -> None:
+            """Pause playback."""
+            self._player.pause()
+
+        def stop(self) -> None:
+            """Stop playback without advancing the queue."""
+            self._player.stop()
+
+        def next_track(self) -> bool:
+            """Advance the queue by one (delegates to the player)."""
+            return self._player.next_track()
+
+        def previous_track(self) -> bool:
+            """Move the queue back by one (delegates to the player)."""
+            return self._player.previous_track()
+
+        def set_folder_path(self, path: str) -> None:
+            """Remember the folder path (used as FileDialog initial folder)."""
+            self._folder_path = path or ""
+
+        def folder_path(self) -> str:
+            """The remembered folder path ('' when unset)."""
+            return self._folder_path
+
+        def buttons(self) -> List[Any]:
+            """The control buttons, in order.
+
+            [open-file, prev, playpause, stop, next]
+            """
+            return [self._file_btn, self._prev_btn,
+                    self._playpause_btn, self._stop_btn, self._next_btn]
+
+        def current_title(self) -> str:
+            """Current track title, or 'No track loaded' when empty."""
+            title = self._player.title
+            return title if title else "No track loaded"
+
+        # -- internals ---------------------------------------------------
+
+        def _set_label_text(self, text: str) -> None:
+            self._label.set_text(text)
+
+        def _on_playpause_clicked(self, *_: Any) -> None:
+            if self._player.is_playing:
+                self.pause()
+            else:
+                self.play()
+
+        def _on_state_change(self, state: str) -> None:
+            icon = ("media-playback-pause-symbolic" if state == "playing"
+                    else "media-playback-start-symbolic")
+            try:
+                self._playpause_btn.set_icon_name(icon)
+            except Exception:
+                pass
+
+        def _on_track_change(self, index: Optional[int]) -> None:
+            title = self._player.title
+            if title:
+                self._set_label_text(title)
+            elif self._player.tracks:
+                self._set_label_text("0/%d tracks" % len(self._player.tracks))
+            else:
+                self._set_label_text("No track loaded")
+
+        def _on_volume_changed(self, scale: Any) -> None:
+            """Scale slider moved: update player volume."""
+            vol = scale.get_value()
+            self._player.set_volume(vol)
+
+        def _on_file_clicked(self, *_: Any) -> None:
+            """Open a single-audio-file chooser (GTK4 FileDialog, native fallback).
+
+            On file chosen -> load_file, which queues the file's parent
+            directory (all AUDIO_EXTENSIONS files, sorted by basename) with
+            the chosen file current, so next-track works across the folder.
+            """
+            try:
+                dialog = Gtk.FileDialog.new()
+                dialog.set_title("Open audio file")
+                dialog.set_filters(self._audio_file_filters())
+                parent = self._transient_window()
+                dialog.open(parent, None, self._file_chosen, None)
+                return
+            except Exception as exc:
+                log.warning("Gtk.FileDialog unavailable: %s", exc)
+            self._fallback_file_chooser()
+
+        def _transient_window(self) -> Any:
+            """Best-effort Gtk.Window ancestor of this bar (None when headless)."""
+            try:
+                return self.get_ancestor(Gtk.Window)
+            except Exception:
+                return None
+
+        def _audio_file_filters(self) -> Any:
+            """GLib.ListModel of Gtk.FileFilter (one pattern per extension)."""
+            try:
+                gfilter = Gtk.FileFilter()
+                gfilter.set_name("Audio files")
+                for ext in sorted(AUDIO_EXTENSIONS):
+                    gfilter.add_pattern("*" + ext)
+                from gi.repository import Gio
+                store = Gio.ListStore.new(Gtk.FileFilter)
+                store.append(gfilter)
+                return store
+            except Exception as exc:
+                log.warning("could not build file filter: %s", exc)
+                return None
+
+        def _file_chosen(self, dialog: Any, result: Any, _user_data: Any = None) -> None:
+            """Gtk.FileDialog open_file callback."""
+            try:
+                file = dialog.open_finish(result)
+            except Exception as exc:
+                log.warning("file selection failed: %s", exc)
+                return
+            if file is None:
+                return
+            try:
+                path = file.get_path()
+            except Exception:
+                path = None
+            if path:
+                self.set_folder_path(os.path.dirname(path))
+                self.load_file(path)
+
+        def _fallback_file_chooser(self) -> None:
+            """Gtk.FileChooserNative fallback for old GTK builds."""
+            try:
+                parent = self._transient_window()
+                chooser = Gtk.FileChooserNative.new(
+                    "Open audio file", parent,
+                    Gtk.FileChooserAction.OPEN, None, None)
+                try:
+                    chooser.select_multiple_files(False)
+                except Exception:
+                    pass
+                chooser.connect("response", self._native_file_response)
+                chooser.show()
+            except Exception as exc:
+                log.warning("file chooser fallback failed: %s", exc)
+
+        def _native_file_response(self, chooser: Any, response: Any) -> None:
+            try:
+                if response == Gtk.ResponseType.ACCEPT:
+                    file = chooser.get_file()
+                    if file is not None:
+                        path = file.get_path()
+                        if path:
+                            self.set_folder_path(os.path.dirname(path))
+                            self.load_file(path)
+            except Exception as exc:
+                log.warning("native file response failed: %s", exc)
+            finally:
+                try:
+                    chooser.destroy()
+                except Exception:
+                    pass
+
+else:  # GTK unavailable: keep the module importable with a minimal stub.
+
+    class MusicBar:  # type: ignore[no-redef]
+        """Headless stub mirroring the MusicBar contract (no GTK available)."""
+
+        def __init__(self) -> None:
+            self._player = MusicPlayer()
+            self._folder_path = ""
+            self._label_text = "No track loaded"
+
+        @property
+        def player(self) -> MusicPlayer:
+            return self._player
+
+        def load_folder(self, path: str) -> int:
+            files: List[str] = []
+            try:
+                for name in sorted(os.listdir(path), key=str.lower):
+                    full = os.path.join(path, name)
+                    if (os.path.isfile(full)
+                            and os.path.splitext(name)[1].lower() in AUDIO_EXTENSIONS):
+                        files.append(os.path.abspath(full))
+            except OSError:
+                return 0
+            self._player.tracks = files
+            self._player.current_index = None
+            self._label_text = ("0/%d tracks" % len(files)) if files else "No track loaded"
+            return len(files)
+
+        def load_file(self, path: str) -> bool:
+            """Queue the file's parent directory (headless, no playback).
+
+            Mirrors the GTK contract for queue population: all AUDIO_EXTENSIONS
+            files of the parent folder are queued (sorted by basename) with
+            *path* as the current track. Returns False since playback is inert
+            headless.
+            """
+            if not path:
+                return False
+            full = os.path.abspath(path)
+            if not os.path.isfile(full):
+                return False
+            files = self._scan_audio_files(os.path.dirname(full)) or [full]
+            self._player.tracks = files
+            self._player.current_index = files.index(full) if full in files else None
+            self._label_text = (
+                ("0/%d tracks" % len(files)) if files else "No track loaded")
+            return False
+
+        def _scan_audio_files(self, folder: str) -> List[str]:
+            if not folder:
+                return []
+            files: List[str] = []
+            try:
+                for name in os.listdir(folder):
+                    full_path = os.path.join(folder, name)
+                    if (os.path.isfile(full_path)
+                            and os.path.splitext(name)[1].lower() in AUDIO_EXTENSIONS):
+                        files.append(os.path.abspath(full_path))
+            except OSError:
+                return []
+            files.sort(key=lambda p: os.path.basename(p).lower())
+            return files
+
+        def play(self) -> bool:
+            return self._player.play()
+
+        def pause(self) -> None:
+            self._player.pause()
+
+        def stop(self) -> None:
+            self._player.stop()
+
+        def next_track(self) -> bool:
+            return self._player.next_track()
+
+        def previous_track(self) -> bool:
+            return self._player.previous_track()
+
+        def set_folder_path(self, path: str) -> None:
+            self._folder_path = path or ""
+
+        def folder_path(self) -> str:
+            return self._folder_path
+
+        def buttons(self) -> List[Any]:
+            return []
+
+        def current_title(self) -> str:
+            return self._player.title or self._label_text
+
+        def _on_folder_clicked(self, *_: Any) -> None:
+            """Headless stub: no-op."""
+            pass
