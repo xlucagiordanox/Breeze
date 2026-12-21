@@ -760,6 +760,22 @@ class BreezeApp(Gtk.Application):
         try:
             bar = music_mod.MusicBar()
             bar.add_css_class("breeze-music-bar")
+            # Restore persisted volume (cfg['volume'], default 1.0).
+            try:
+                vol = float(self.cfg.get("volume", 1.0))
+            except (TypeError, ValueError):
+                vol = 1.0
+            try:
+                bar.player.set_volume(max(0.0, min(1.0, vol)))
+                bar._volume_scale.set_value(max(0.0, min(1.0, vol)))
+            except Exception:
+                pass
+            # Persist volume changes back into the config file.
+            try:
+                bar._volume_scale.connect("value-changed",
+                                          self._on_music_volume_changed)
+            except Exception:
+                pass
             try:
                 folder = music_mod.default_folder()
             except Exception:
@@ -772,6 +788,14 @@ class BreezeApp(Gtk.Application):
             return bar
         except Exception:
             return None
+
+    def _on_music_volume_changed(self, scale) -> None:
+        """Music-bar volume slider moved: persist to config."""
+        try:
+            self.cfg["volume"] = max(0.0, min(1.0, float(scale.get_value())))
+            cfg_mod.save_config(self.cfg)
+        except Exception:
+            pass
 
     def _apply_music_bar_theme(self, theme):
         """Push theme colors into the music bar, if present."""
