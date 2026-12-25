@@ -78,7 +78,7 @@ except Exception:  # pragma: no cover - module may not exist yet
     stats_mod = None
 
 APP_ID = "io.github.xlucagiordanox.Breeze"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.10.0"
 
 
 def _menu_button(label_text: str) -> Gtk.MenuButton:

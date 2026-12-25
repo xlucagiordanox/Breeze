@@ -10,7 +10,7 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${1:-$(grep -m1 'set_version' "$ROOT/breeze/app.py" | sed 's/.*"\(.*\)".*/\1/')}
+VERSION=${1:-$(grep -m1 'APP_VERSION' "$ROOT/breeze/app.py" | sed 's/.*"\(.*\)".*/\1/')}
 PYVER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
 BUILD=/tmp/breeze-deb-build
 OUT="$ROOT/breeze_${VERSION}_all.deb"
