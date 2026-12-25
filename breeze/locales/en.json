@@ -44,5 +44,16 @@
   "stat_gpu": "GPU Usage",
   "stat_gpu_temp": "GPU Temperature",
   "stat_ram": "RAM Used (%)",
-  "stat_net": "Network Bandwidth"
+  "stat_net": "Network Bandwidth",
+  "ports_title": "Open Ports",
+  "ports_scan_running": "Scanning listening ports…",
+  "ports_scan_done_n": "{n} listening port(s) found",
+  "ports_scan_empty": "No listening ports found",
+  "ports_scan_failed": "Scan failed",
+  "ports_row_tooltip": "Activate to copy the port number",
+  "ports_col_proto": "Protocol",
+  "ports_col_port": "Port",
+  "ports_col_address": "Address",
+  "ports_col_pid": "PID",
+  "ports_col_process": "Process"
 }

@@ -44,5 +44,16 @@
   "stat_gpu": "Uso GPU",
   "stat_gpu_temp": "Temperatura GPU",
   "stat_ram": "RAM utilizzata (%)",
-  "stat_net": "Banda di rete"
+  "stat_net": "Banda di rete",
+  "ports_title": "Porte aperte",
+  "ports_scan_running": "Scansione delle porte in ascolto…",
+  "ports_scan_done_n": "Trovate {n} porte in ascolto",
+  "ports_scan_empty": "Nessuna porta in ascolto",
+  "ports_scan_failed": "Scansione non riuscita",
+  "ports_row_tooltip": "Attiva per copiare il numero di porta",
+  "ports_col_proto": "Protocollo",
+  "ports_col_port": "Porta",
+  "ports_col_address": "Indirizzo",
+  "ports_col_pid": "PID",
+  "ports_col_process": "Processo"
 }

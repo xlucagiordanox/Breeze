@@ -51,6 +51,7 @@ from gi.repository import GLib, Gdk, Gio, Gtk, Vte, Pango, GObject  # noqa: E402
 from breeze import config as cfg_mod
 from breeze import locales
 from breeze import nethosts
+from breeze import portswin
 from breeze import prefs as prefs_mod
 from breeze import search as search_mod
 from breeze import themes as themes_mod
@@ -78,7 +79,7 @@ except Exception:  # pragma: no cover - module may not exist yet
     stats_mod = None
 
 APP_ID = "io.github.xlucagiordanox.Breeze"
-APP_VERSION = "0.10.0"
+APP_VERSION = "0.11.0"
 
 
 def _menu_button(label_text: str) -> Gtk.MenuButton:
@@ -629,6 +630,16 @@ class BreezeApp(Gtk.Application):
         ip_label.set_margin_end(8)
         ip_label.set_tooltip_text("Local IP address")
         bar.append(ip_label)
+
+        # --- Open-ports button: lists the local listening ports ---
+        ports_btn = Gtk.Button.new_from_icon_name("network-server-symbolic")
+        ports_btn.add_css_class("flat")
+        ports_btn.add_css_class("breeze-search-btn")
+        ports_btn.set_tooltip_text(locales.t("ports_title"))
+        ports_btn.set_margin_end(4)
+        ports_btn.connect("clicked",
+                         lambda *_: portswin.show_port_window(self.window))
+        bar.append(ports_btn)
 
         # --- Search button (magnifier icon): opens the local-network
         # --- host scanner window (breeze.nethosts) ---
@@ -1378,6 +1389,10 @@ class BreezeApp(Gtk.Application):
         version = Gtk.Label(label=f"Versione {APP_VERSION}" if locales.current_language() == "it"
                             else f"Version {APP_VERSION}")
         box.append(version)
+
+        credit = Gtk.Label(label="a terminal from justaluke")
+        credit.add_css_class("dim-label")
+        box.append(credit)
 
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         btn_box.set_halign(Gtk.Align.CENTER)
