@@ -709,16 +709,25 @@ if _HAVE_GTK:
             # freeze the handle at 0 (the 'progress bar stuck' bug).
             self._seek_value_handler_id = self._seek_scale.connect(
                 "value-changed", self._on_seek_moved)
-            try:
-                self._seek_scale.connect("button-press-event",
-                                         self._on_seek_press)
-                self._seek_scale.connect("button-release-event",
-                                         self._on_seek_release)
-            except Exception:
-                # Older GTK builds may not expose these events on Scale:
-                # value-changed alone still drives seeking.
-                pass
+            # Pointer input on GTK4 Scale must be handled through a
+            # gesture, NOT through the 'button-press-event' signal: in
+            # GTK4 that legacy signal fires AFTER the internal GtkRange
+            # drag handling has already run, so the drag fights the live
+            # seek updates of the timer (the 'slider tilts/jumps while
+            # dragging' bug). With a press/release gesture we set
+            # _seek_dragging BEFORE the range moves the handle, so every
+            # value-changed echo is suppressed until the press is
+            # released. This GTK4 build lacks GtkGestureMultiPress/Gtk-
+            # GestureSingle; GtkGestureClick provides the same press/
+            # release semantics (set_button(1) = left button only).
+            press_gesture = Gtk.GestureClick.new()
+            press_gesture.set_button(1)
+            press_gesture.connect("pressed", self._on_seek_press_gesture)
+            press_gesture.connect("released", self._on_seek_release_gesture)
+            self._seek_scale.add_controller(press_gesture)
+            self._seek_press_gesture = press_gesture
             self._seek_dragging = False
+            self._seek_debounce_id: Optional[int] = None
             self._seek_duration_ns = 0  # cached per track, for seek mapping
 
             # Duration label (full track 'm:ss') is now shown as part of
@@ -913,21 +922,54 @@ if _HAVE_GTK:
 
         # -- seek bar ----------------------------------------------------
 
-        def _on_seek_press(self, scale: Any, event: Any) -> bool:
-            """User grabbed the seek slider: stop timer updates while dragging."""
-            self._seek_dragging = True
-            return False  # let the Scale handle the click normally
+        def _on_seek_press_gesture(self, *_args) -> bool:
+            """Left button pressed on the seek slider: freeze timer updates.
 
-        def _on_seek_release(self, scale: Any, event: Any) -> bool:
-            """User released the seek slider: seek to the picked position."""
+            Signature is *_args on purpose: the exact argument list this
+            PyGObject binding passes to gesture signals varies per build,
+            and a fixed signature raises TypeError inside the signal
+            emission (swallowed by GObject, so the flag never gets set and
+            seeking silently stops working).
+            """
+            self._note_seek_user_input()
+            return False  # let the Scale handle the click/drag normally
+
+        def _on_seek_release_gesture(self, *_args) -> bool:
+            """Left button released: seek to the picked position."""
+            self._cancel_seek_debounce()
             self._seek_dragging = False
             self._seek_to_value()
             return False
 
-        def _on_seek_moved(self, scale: Any) -> None:
-            """value-changed fallback (keyboard/scroll adjustments)."""
-            if not self._seek_dragging:
-                self._seek_to_value()
+        def _on_seek_moved(self, *_args) -> None:
+            """value-changed handler: real user input moved the slider.
+
+            The timer's own updates are handler-blocked, so this fires ONLY
+            for genuine user interaction. Debounce it: while the user keeps
+            moving the handle, keep pushing the seek back; 250 ms after the
+            last change, seek once to the final position. This is the
+            robust path that works even if the gesture's pressed/released
+            signals never fire on this binding.
+            """
+            self._note_seek_user_input()
+
+        def _note_seek_user_input(self) -> None:
+            """Mark the drag active and (re)schedule the debounced seek."""
+            self._seek_dragging = True
+            self._cancel_seek_debounce()
+            self._seek_debounce_id = GLib.timeout_add(250, self._seek_debounce_fire)
+
+        def _cancel_seek_debounce(self) -> None:
+            if self._seek_debounce_id is not None:
+                GLib.source_remove(self._seek_debounce_id)
+                self._seek_debounce_id = None
+
+        def _seek_debounce_fire(self) -> bool:
+            """250 ms after the last user input: seek once, unfreeze timer."""
+            self._seek_debounce_id = None
+            self._seek_dragging = False
+            self._seek_to_value()
+            return False
 
         def _seek_to_value(self) -> None:
             """Map the slider value (0..1) to a position and seek."""

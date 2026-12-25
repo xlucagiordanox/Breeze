@@ -35,7 +35,6 @@ Type=Application
 Name=Breeze
 Comment=Lightweight Linux terminal with tabs, themes and transparency
 Exec=breeze
-Icon=breeze
 Terminal=false
 Categories=System;TerminalEmulator;
 EOF
@@ -45,13 +44,6 @@ cp "$ROOT/README.md" "$ROOT/LICENSE" "$BUILD/usr/share/doc/breeze/"
 cp -r "$ROOT/docs" "$BUILD/usr/share/doc/breeze/docs"
 cp "$ROOT/debian/DEBIAN/control" "$BUILD/DEBIAN/control"
 sed -i "s/^Version: .*/Version: $VERSION/" "$BUILD/DEBIAN/control"
-
-# App icon: PNG sizes -> hicolor icon theme (breeze.png per size dir).
-for sz in 16 24 32 48 64 128 256 512; do
-    mkdir -p "$BUILD/usr/share/icons/hicolor/${sz}x${sz}/apps"
-    cp "$ROOT/breeze/data/icons/breeze-${sz}.png" \
-       "$BUILD/usr/share/icons/hicolor/${sz}x${sz}/apps/breeze.png"
-done
 
 rm -f "$OUT"
 dpkg-deb --build --root-owner-group "$BUILD" "$OUT"

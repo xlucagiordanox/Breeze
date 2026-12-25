@@ -78,6 +78,7 @@ except Exception:  # pragma: no cover - module may not exist yet
     stats_mod = None
 
 APP_ID = "io.github.xlucagiordanox.Breeze"
+APP_VERSION = "0.9.0"
 
 
 def _menu_button(label_text: str) -> Gtk.MenuButton:
@@ -283,13 +284,6 @@ class BreezeApp(Gtk.Application):
     def __init__(self):
         super().__init__(application_id=APP_ID,
                          flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
-        # Application-level default icon: makes the window icon resolvable
-        # by the name "breeze" even when running from the source tree
-        # (install_icon() below has populated the user icon theme).
-        try:
-            self.set_default_icon_name("breeze")
-        except Exception:
-            pass
         self.cfg = cfg_mod.load_config()
         self.window = None
         self.notebook = None
@@ -329,6 +323,7 @@ class BreezeApp(Gtk.Application):
         actions = {
             "new_tab": self.action_new_tab,
             "close_tab": self.action_close_tab,
+            "open_file_manager": self.action_open_file_manager,
             "next_tab": self.action_next_tab,
             "previous_tab": self.action_previous_tab,
             "copy": self._vte_copy,
@@ -349,6 +344,17 @@ class BreezeApp(Gtk.Application):
             act = Gio.SimpleAction.new(name, None)
             act.connect("activate", cb)
             self.add_action(act)
+
+        # Action group "win" so that menu models referencing "win.<name>"
+        # resolve correctly. GTK4 MenuButton popovers look up the action
+        # group by the prefix before the dot; without a group named "win"
+        # the menu items render but their activate does nothing.
+        win_group = Gio.SimpleActionGroup()
+        for name, cb in actions.items():
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            win_group.add_action(act)
+        self._win_action_group = win_group
 
         # One stateful boolean action per stat key, so the View-menu
         # entries render as check menu items (state = checked). Initial
@@ -573,24 +579,22 @@ class BreezeApp(Gtk.Application):
     def _build_menu_bar(self):
         """Classic-looking menu bar: File, View, Help.
 
-        File and Help are intentionally empty placeholders for now; View
-        carries the system-stats checkbox list. Returns a horizontal box
+        File carries 'Open File Manager Here' (opens the file manager in
+        the current tab's shell directory) and 'Close' (closes the current
+        terminal). Help is an intentionally empty placeholder; View carries
+        the system-stats checkbox list. Returns a horizontal box
         (or None when the stats module is unavailable).
         """
         bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         bar.add_css_class("breeze-menubar")
         bar.set_halign(Gtk.Align.FILL)
 
-        # App icon at the very left of the menu bar (top-left of the
-        # window): XFCE/Xfwm does not render the icon inside the
-        # client-side header bar, so we show it here instead.
-        if getattr(self, "_app_icon_picture", None) is not None:
-            bar.append(self._app_icon_picture)
-
-        # --- File menu (empty placeholder) ---
+        # --- File menu (Open File Manager Here / Close) ---
         file_btn = _menu_button(locales.t("menu_file"))
         _hide_menu_button_arrow(file_btn)
-        file_menu = Gio.Menu()  # deliberately empty for now
+        file_menu = Gio.Menu()
+        file_menu.append(locales.t("file_open_file_manager"), "win.open_file_manager")
+        file_menu.append(locales.t("file_close_terminal"), "win.close_tab")
         file_btn.set_menu_model(file_menu)
         file_btn.set_tooltip_text(locales.t("menu_file"))
         bar.append(file_btn)
@@ -603,10 +607,11 @@ class BreezeApp(Gtk.Application):
         self._view_popover = view_pop
         bar.append(view_btn)
 
-        # --- Help menu (empty placeholder) ---
+        # --- Help menu (About) ---
         help_btn = _menu_button(locales.t("menu_help"))
         _hide_menu_button_arrow(help_btn)
-        help_menu = Gio.Menu()  # deliberately empty for now
+        help_menu = Gio.Menu()
+        help_menu.append(locales.t("about"), "win.about")
         help_btn.set_menu_model(help_menu)
         help_btn.set_tooltip_text(locales.t("menu_help"))
         bar.append(help_btn)
@@ -833,20 +838,12 @@ class BreezeApp(Gtk.Application):
         w, h = self.cfg["window_size"]
         win.set_default_size(int(w), int(h))
         win.set_title(f"Breeze - {_user_host_label()}")
-        # Window icon: prefer the icon installed in the system theme
-        # ("breeze", set by the .deb); when running from the source tree
-        # there is no system icon, so load the bundled PNG directly.
-        try:
-            win.set_default_icon_name("breeze")
-        except Exception:
-            pass
-        try:
-            from breeze import icon_path
-            _icon_file = icon_path(128) or icon_path()
-            if _icon_file:
-                win.set_icon_name(_icon_file)
-        except Exception:
-            pass
+
+        # Insert the "win" action group so menu models using "win.<name>"
+        # resolve. Without this the MenuButton popovers render the items
+        # but activating them does nothing.
+        if getattr(self, "_win_action_group", None) is not None:
+            win.insert_action_group("win", self._win_action_group)
 
         # GTK4 has no window menu bar. The old top-left hamburger MenuButton
         # was removed; the header bar now carries only the theme picker
@@ -859,24 +856,6 @@ class BreezeApp(Gtk.Application):
             # Never let a broken theme picker prevent the window opening.
             pass
         win.set_titlebar(header)
-        # XFCE/Xfwm does not draw the icon inside a client-side header
-        # bar; expose it as a widget at the very start of the menubar so
-        # it shows in the top-left of the window content area.
-        try:
-            from breeze import icon_path as _breeze_icon_path
-            _icon_file = _breeze_icon_path(48) or _breeze_icon_path()
-            if _icon_file:
-                _icon_picture = Gtk.Picture.new_for_filename(_icon_file)
-                _icon_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
-                _icon_picture.set_can_shrink(True)
-                _icon_picture.set_size_request(24, 24)
-                _icon_picture.set_margin_start(6)
-                _icon_picture.set_margin_top(4)
-                _icon_picture.set_margin_bottom(4)
-                _icon_picture.set_valign(Gtk.Align.CENTER)
-                self._app_icon_picture = _icon_picture
-        except Exception:
-            self._app_icon_picture = None
 
         # Main content: notebook on top, optional music bar below. The bar
         # lives in the window-level container, so it survives tab close/open.
@@ -940,11 +919,6 @@ class BreezeApp(Gtk.Application):
                     self._new_tab_button.connect("clicked", lambda *_: self.add_new_tab())
                     header.append(self._new_tab_button)
 
-                    clear_btn = Gtk.Button(label="Clear")
-                    clear_btn.add_css_class("flat")
-                    clear_btn.set_tooltip_text("Clear all terminals (Ctrl+L)")
-                    clear_btn.connect("clicked", lambda *_: self._vte_reset_all())
-                    header.append(clear_btn)
                     break
                 header = nxt
             else:
@@ -1060,6 +1034,32 @@ class BreezeApp(Gtk.Application):
         tab = self._current_tab()
         if tab is not None:
             self.close_tab(tab)
+
+    def action_open_file_manager(self, *_):
+        """Open the system file manager at the current tab's shell cwd."""
+        path = os.path.expanduser("~")
+        tab = self._current_tab()
+        if tab is not None:
+            try:
+                uri = tab.terminal.get_current_directory_uri()
+                if uri:
+                    path = uri.filename
+            except Exception:
+                # Older VTE builds may lack get_current_directory_uri();
+                # fall back to the HOME directory.
+                pass
+        for mgr in ("thunar", "nautilus", "nemo", "pcmanfm", "xdg-open"):
+            try:
+                subprocess.Popen(
+                    [mgr, path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except FileNotFoundError:
+                continue
+            except Exception:
+                return
 
     def action_next_tab(self, *_):
         if self.notebook and self.notebook.get_n_pages() > 0:
@@ -1177,18 +1177,6 @@ class BreezeApp(Gtk.Application):
             # Last-resort fallback: reset the widget entirely.
             try:
                 terminal.reset(True, False)
-            except Exception:
-                pass
-
-    def _vte_reset_all(self):
-        """Clear every terminal tab (visible content + scrollback), keeping
-        each shell prompt intact."""
-        if self.notebook is None:
-            return
-        for i in range(self.notebook.get_n_pages()):
-            page = self.notebook.get_nth_page(i)
-            try:
-                self._clear_terminal(page.terminal)
             except Exception:
                 pass
 
@@ -1369,13 +1357,91 @@ class BreezeApp(Gtk.Application):
         self.quit()
 
     def _show_about(self, *_):
-        dialog = Gtk.AboutDialog.new()
-        dialog.set_transient_for(self.window)
-        dialog.set_program_name("Breeze")
-        dialog.set_version("0.9.0")
-        dialog.set_comments("A novel Linux terminal with tabs, themes and transparency.")
-        dialog.set_license_type(Gtk.License.MIT_X11)
-        dialog.present()
+        """Simple About window: program name, version, License + Close."""
+        win = Gtk.Window()
+        win.set_title(locales.t("about"))
+        win.set_transient_for(self.window)
+        win.set_modal(True)
+        win.set_resizable(False)
+        win.set_default_size(320, -1)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+
+        name = Gtk.Label(label="Breeze")
+        name.add_css_class("title-1")
+        box.append(name)
+
+        version = Gtk.Label(label=f"Versione {APP_VERSION}" if locales.current_language() == "it"
+                            else f"Version {APP_VERSION}")
+        box.append(version)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        btn_box.set_halign(Gtk.Align.CENTER)
+        btn_box.set_margin_top(6)
+
+        license_btn = Gtk.Button(label=locales.t("about_license_button"))
+        license_btn.connect("clicked", lambda *_: self._show_license())
+        btn_box.append(license_btn)
+
+        close_btn = Gtk.Button(label=locales.t("about_close_button"))
+        close_btn.connect("clicked", lambda *_: win.close())
+        btn_box.append(close_btn)
+
+        box.append(btn_box)
+        win.set_child(box)
+        win.present()
+
+    def _show_license(self):
+        """Show the LICENSE file contents in a simple window."""
+        win = Gtk.Window()
+        win.set_title(locales.t("about_license_button"))
+        win.set_transient_for(self.window)
+        win.set_modal(True)
+        win.set_default_size(560, 420)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        box.set_margin_top(12)
+        box.set_margin_bottom(12)
+        box.set_margin_start(12)
+        box.set_margin_end(12)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_vexpand(True)
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+
+        text = Gtk.Label(label=self._read_license_text())
+        text.set_wrap(True)
+        text.set_xalign(0)
+        text.set_selectable(True)
+        scroll.set_child(text)
+        box.append(scroll)
+
+        close_btn = Gtk.Button(label=locales.t("about_close_button"))
+        close_btn.set_halign(Gtk.Align.CENTER)
+        close_btn.connect("clicked", lambda *_: win.close())
+        box.append(close_btn)
+
+        win.set_child(box)
+        win.present()
+
+    @staticmethod
+    def _read_license_text() -> str:
+        """Read the project LICENSE file; fall back to a short notice."""
+        candidates = [
+            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "LICENSE"),
+            "/usr/share/doc/breeze/copyright",
+        ]
+        for path in candidates:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return f.read()
+            except OSError:
+                continue
+        return "MIT License\n\nCopyright (c) 2026 justaluke"
 
     def _on_close_request(self, window):
         # Persist window size before closing.
@@ -1505,14 +1571,6 @@ def tab_label_widget(tab):
 
 
 def main():
-    # Make the bundled app icon resolvable as icon name "breeze" for the
-    # icon theme (matters when running from the source tree, where no
-    # system icon is installed by a package).
-    try:
-        from breeze import install_icon
-        install_icon("breeze")
-    except Exception:
-        pass
     app = BreezeApp()
     return app.run(sys.argv)
 
